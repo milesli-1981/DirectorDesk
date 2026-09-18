@@ -95,12 +95,16 @@ function raySegmentClosest(
  *
  * 两级判定，取**沿射线最近**的那个：
  *
- * 1. **真射线-盒**（`rayObjectBox`）—— 用对象实际的 `[bottom, top] × footprint` 实体盒，
+ * 1. **真射线-盒**（`rayObjectBox`）—— 用对象实际的实体盒（楼梯走 `stairRect`，见那里），
  *    按抓取容差外扩，`rotation` 生效。这是 3D 化后必须有的：堆叠的两个盒子共用同一个
  *    (x, z)，只有盒子测试能靠 t 分辨导演点的是哪一层。
  * 2. **竖向圆柱兜底**（保留扩展前的判定）—— 射线到"从底到顶的竖直线段"的距离 ≤ 抓取半径。
  *    它比盒子宽松（不要求射线真的穿进盒里），是"点边上一点也能选中"的手感来源。
  *    两条并存 ⇒ 只增不减，不会有"以前点得中、现在点不中"的回退。
+ *
+ * **楼梯不参与兜底**：那根竖线立在对象原点上、半径还按 `max(w, d)/2` 外扩 —— 而楼梯的
+ * 原点在**坡脚**、`d` 是整条折线的水平长，于是抓取圈半径有好几米，
+ * "点哪儿都选中楼梯"。楼梯的盒测试（已带 `radius` 容差）覆盖得比这条兜底更准。
  */
 export function hitObjectRay(
   state: DirectorState,
@@ -120,15 +124,17 @@ export function hitObjectRay(
     const topY = bottomY + object.footprint.h;
 
     let t: number | null = rayObjectBox(ray, object, bottomY, topY, radius);
-    // 圆柱兜底：高的对象用 footprint.h（不再是写死的 ACTOR_HEIGHT），容差按半宽外扩。
-    const grabRadius = radius + Math.max(object.footprint.w, object.footprint.d) / 2;
-    const cylinder = raySegmentClosest(
-      ray,
-      new THREE.Vector3(px, bottomY, pz),
-      new THREE.Vector3(px, topY, pz),
-    );
-    if (cylinder.distance <= grabRadius && (t === null || cylinder.t < t)) {
-      t = cylinder.t;
+    if (object.topShape !== "stair") {
+      // 圆柱兜底：高的对象用 footprint.h（不再是写死的 ACTOR_HEIGHT），容差按半宽外扩。
+      const grabRadius = radius + Math.max(object.footprint.w, object.footprint.d) / 2;
+      const cylinder = raySegmentClosest(
+        ray,
+        new THREE.Vector3(px, bottomY, pz),
+        new THREE.Vector3(px, topY, pz),
+      );
+      if (cylinder.distance <= grabRadius && (t === null || cylinder.t < t)) {
+        t = cylinder.t;
+      }
     }
     if (t !== null && (!best || t < best.distance)) {
       best = { object, distance: t };

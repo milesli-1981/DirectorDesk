@@ -40,6 +40,14 @@ export function restsOn(upper: DirectorObject, lower: DirectorObject): boolean {
   if (upper.id === lower.id) return false;
   // 只有 set 之间互相堆叠；演员站着不算"堆叠关系"（人不是几何的一部分）。
   if (upper.role !== "set" || lower.role !== "set") return false;
+  // **楼梯不当"上层"**：它是**跨接结构**（从坡脚到坡顶横跨整段水平距离），不是"平底压在
+  // 平顶上的盒子" —— 它的 `bottom` 只在坡脚那一点成立，footprint 覆盖的其它地方下面
+  // 根本没有实体。于是"从某高台出发的楼梯"会被判成压在那个高台上（坡脚恰好相切 + 两者
+  // AABB 在锚点处重叠），后果是：对象列表里被折叠进那栋楼的堆叠行（看着像"楼梯不见了"）、
+  // 拖那栋楼还会把楼梯一起拽走、把另一端拽脱。
+  // 「楼梯 = 路径 + 高度」（见 Inspector 的说明），它始终是列表里的**一个独立对象**。
+  // （盒子压在楼梯顶面上仍算堆叠 —— 那是真的相切；这里只否掉"楼梯压别人"。）
+  if (upper.topShape === "stair") return false;
   if (!footprintsOverlap(upper, lower)) return false;
   // upper 的底面 ≈ lower 的顶面。用底部区间+顶面比较（bottom 可能是桥体下沿，
   // 但"压在上面"永远是拿 upper.bottom 比 lower.top）。

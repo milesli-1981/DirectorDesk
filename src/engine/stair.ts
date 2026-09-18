@@ -66,7 +66,8 @@ export interface StairRun {
 export const STAIR_VISUAL_STEP = 0.16;
 
 /**
- * 「悬空板」楼梯的踏板厚度（米）：`stair.solid === false` 时，每级只留这么厚的一块板。
+ * 「悬空板」楼梯的踏板厚度（米）：**不填充**（`stair.solid !== true`，也就是缺省）时，
+ * 每级只留这么厚的一块板。
  *
  * 与 `STAIR_VISUAL_STEP`（级高）同量级但略薄 —— 视觉上读得出"这是板、不是台阶"，
  * 又不会薄到像纸片。**只影响渲染**（物理是连续坡面，见 `StairSpec.solid` 的说明）。
@@ -768,6 +769,22 @@ export function stairHandleY(object: DirectorObject, x: number, z: number): numb
   const y = stairHitAt(object, x, z);
   // 顶面高度内联（不引 ground.ts：那会与 `ground → stair` 形成环）。
   return Number.isNaN(y) ? (object.baseY ?? 0) + object.footprint.h : y;
+}
+
+/**
+ * **实心楼梯的填充下沿**（世界米）：基准面 `y = 0`。
+ *
+ * 为什么不取 `objectBottom`：楼梯架在两栋楼之间时，坡脚落在高台顶面上（`baseY = 3`），
+ * 只填到坡脚就成了一条**悬空的楔子** —— 作者报的"实心楼梯没有落地，应该是高度算错了"。
+ * 面板上那句"实心（填充到地面）"说的也正是这件事；两者原先各说各话（渲染填到底面、
+ * 文案写"到地面"），这里统一到文案这一侧。
+ *
+ * 平地起的楼梯 `objectBottom === 0`，两者取值相同 ⇒ 逐像素不变。
+ *
+ * （底面高度内联，不引 `ground.ts`：那会与 `ground → stair` 形成环。）
+ */
+export function stairFillBottom(object: DirectorObject): number {
+  return Math.min(object.bottom ?? object.baseY ?? 0, 0);
 }
 
 /* ------------------------------------------------------------ 路径的三种来源 */

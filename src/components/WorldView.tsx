@@ -46,6 +46,7 @@ import {
   STAIR_HANDLE_LIFT,
   STAIR_TREAD_THICKNESS,
   stairBounds,
+  stairFillBottom,
   stairHandleY,
   stairTreads,
 } from "../engine/stair";
@@ -397,6 +398,10 @@ function capturePointer(event: ThreeEvent<PointerEvent>) {
  * 只在 terrain 模式下渲染：planar 世界里没有"高度"这回事，多一个把手只会让人困惑。
  * 读数用 DOM（`<Html>`）而不是画进场景 —— 它是编辑辅助，不该被录进导出视频
  * （与 `NameTag` 特意用 WebGL sprite 的理由正好相反，见其注释）。
+ *
+ * **水平锚点跟着 `decorAnchor` 走**：楼梯的原点在坡脚，杆子立在那儿会离楼梯本体好几米
+ * （架在两栋楼之间时更是飘在半空），作者会说"这抓手在我没想到的地方"。与选中环 / 名字 /
+ * 锁标同一个口径 —— 挂在对象原点上的装饰对楼梯一律改挂**几何中心**。
  */
 function HeightHandle({
   object,
@@ -410,8 +415,9 @@ function HeightHandle({
   const poleBottom = top + 0.3;
   const grip = top + 1.5;
   const accent = hovered ? "#ffffff" : "#f0a35a";
+  const anchor = stairCenterWorld(object);
   return (
-    <group position={[object.x, 0, object.z]}>
+    <group position={[anchor?.x ?? object.x, 0, anchor?.z ?? object.z]}>
       <mesh position={[0, (poleBottom + grip) / 2, 0]}>
         <cylinderGeometry args={[0.025, 0.025, grip - poleBottom, 8]} />
         <meshBasicMaterial color={accent} transparent opacity={0.85} />
@@ -824,26 +830,32 @@ const StairMesh = memo(function StairMesh({ object }: { object: DirectorObject }
     const rot = (object.rotation * Math.PI) / 180;
     const cos = Math.cos(rot);
     const sin = Math.sin(rot);
-    // 缺省实心（旧行为不变）：每级从对象底面砌到该级顶面。
-    // `solid: false` = **悬空板**：只留一块 12cm 的板贴着顶面，楼梯可以看穿底下。
-    // **只对真的有路径的楼梯生效**：没有路径的"楼梯"只是一段退化的直跑盒子，
+    // **缺省 = 悬空板**（见 `StairSpec.solid`）：作者要的是"楼梯"这个**构件**，不是一坨砌体。
+    // `solid: true` 才填充 —— 而且从**地面**砌起（`stairFillBottom`），不是从对象底面：
+    // 楼梯架在两栋楼之间时坡脚在高台顶面上，只填到坡脚就成了一条悬空的楔子
+    // （作者报的"实心楼梯没有落地"）。
+    // 板 / 填充**只对真的有路径的楼梯生效**：没有路径的"楼梯"只是一段退化的直跑盒子，
     // 把它抽成纸片没有意义 —— 也免得上游某个对象只是挂着 `topShape: "stair"` 就被误伤。
-    const plate = object.stair?.solid === false && (object.stair.path?.length ?? 0) >= 2;
+    const plate = object.stair?.solid !== true && (object.stair?.path?.length ?? 0) >= 2;
+    const fillBottom = stairFillBottom(object);
+    // 实心体的下沿在父 group 的**局部**高度（group 原点在 `bottom`）。
+    const localFillBottom = fillBottom - bottom;
     return stairTreads(object).map((tread) => {
       const dx = tread.x - object.x;
       const dz = tread.z - object.z;
       const top = tread.top - bottom; // 该级顶面（父 group 的局部高度）
+      const solidH = Math.max(tread.top - fillBottom, 0.02);
       return {
         x: dx * cos - dz * sin,
         z: dx * sin + dz * cos,
         heading: tread.heading - rot,
         width: tread.halfWidth * 2,
         depth: tread.length,
-        height: plate ? STAIR_TREAD_THICKNESS : Math.max(top, 0.02),
-        // 盒心：实心从底面砌起（盒心 = 半高）；悬空板贴着顶面往下挂（最底下一级落到地面）。
+        height: plate ? STAIR_TREAD_THICKNESS : solidH,
+        // 盒心：实心从**地面**砌起（盒心 = 下沿 + 半高）；悬空板贴着顶面往下挂。
         y: plate
           ? Math.max(top - STAIR_TREAD_THICKNESS / 2, STAIR_TREAD_THICKNESS / 2)
-          : Math.max(top, 0.02) / 2,
+          : localFillBottom + solidH / 2,
       };
     });
   }, [object, bottom]);
@@ -2893,7 +2905,9 @@ function Interaction() {
 
     // 抽象楼梯：选中楼梯时，**路径点把手优先于"点到楼梯本体"** ——
     // 把手就贴在楼梯面上，不先拦下来就会永远点在楼梯的盒子上。
-    if (store.selectedKind === "object") {
+    // 但**绘路径时不拦**：那时画布上的输入都属于"画"（与上面人物路径标记同一条规则），
+    // 否则作者在楼梯上落笔，却把某个路径点拽走了。
+    if (store.selectedKind === "object" && !store.pathDrawMode) {
       const fovPx = (camera as THREE.PerspectiveCamera).fov || DIRECTOR_FOV;
       const focalPx = size.height / (2 * Math.tan((fovPx * Math.PI) / 360));
       const stairPt = hitStairPathPointScreen(
@@ -2909,7 +2923,9 @@ function Interaction() {
           objectId: stairPt.objectId,
           pointId: stairPt.pointId,
           moved: false,
-          origin: point,
+          // 起点取**把手自己那一层**的水平面交点，不是 y=0 的地面投影 ——
+          // 否则"按住不动"都会被判成已经位移了一大截（见 `handleMove` 同处的注释）。
+          origin: planePointAtHeight(event, stairPt.center[1]) ?? point,
         });
         capturePointer(event);
         return;
@@ -3156,13 +3172,25 @@ function Interaction() {
       // 拖楼梯路径点：只改这一个点的 x/z，坡度 / 转角平台 / 踏步全部自动重算。
       const stairObj = store.state.objects.find((o) => o.id === drag.objectId);
       const stairPath = stairObj?.stair?.path;
-      if (stairObj && stairPath) {
-        if (Math.hypot(point.x - drag.origin.x, point.z - drag.origin.z) > 0.15) drag.moved = true;
+      const cur = stairPath?.find((p) => p.id === drag.pointId);
+      if (stairObj && stairPath && cur) {
+        // 落点投到**把手自己那一层**的水平面（与相机路径点同源，见 `planePointAtHeight`）：
+        // 把手浮在楼梯面上几米高，拿它在 y=0 平面上的投影当落点会**瞬移** `h / tan(俯角)`
+        // —— 3m 高、30° 俯角就是 5.2m。作者看到的就是"一碰这个抓手，点就飞到别处、
+        // 整条楼梯跟着到处跑"。
+        const onPlane = planePointAtHeight(
+          event,
+          stairHandleY(stairObj, cur.x, cur.z) + STAIR_HANDLE_LIFT,
+        );
+        const nx = onPlane ? onPlane.x : point.x;
+        const nz = onPlane ? onPlane.z : point.z;
+        if (Math.hypot(nx - drag.origin.x, nz - drag.origin.z) > 0.15) drag.moved = true;
         store.updateAsset(drag.objectId, {
+          // 带上 `stair` 里其余字段（尤其 `solid`）：`updateAsset` 是**浅合并**，
+          // 只给 `{ path }` 会把填充开关静默抹掉。
           stair: {
-            path: stairPath.map((p) =>
-              p.id === drag.pointId ? { ...p, x: point.x, z: point.z } : p,
-            ),
+            ...stairObj.stair,
+            path: stairPath.map((p) => (p.id === drag.pointId ? { ...p, x: nx, z: nz } : p)),
           },
         });
       }

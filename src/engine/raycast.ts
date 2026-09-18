@@ -4,6 +4,7 @@ import { coversXZ, objectBottom, objectTop, topAt } from "./ground";
 import {
   runPlane,
   stairHitAt,
+  stairRect,
   stairRunAt,
   stairRunHeightAt,
   stairRuns,
@@ -138,6 +139,12 @@ const _boxRot = new THREE.Matrix4();
  * 与 `coversXZ` 的改动同源：渲染是转的，判定就必须是转的。用裸 AABB 的话，
  * 把 10×1 的墙转 90°，点击 5m 外的地方也会选中它。
  *
+ * **楼梯例外**：它的 `footprint` 不是它的水平范围 —— 原点是**坡脚锚点**，而 `d` 是整条
+ * 折线的水平长。照 footprint 摆盒会得到一个又大又错位的盒子（还朝坡脚**身后**伸出去
+ * `d/2`），于是"点建筑 / 点空地却选中楼梯"（盒越大，射线进入得越早，它就把真正被点的
+ * 东西抢走了）；`raycastGround` 的遮挡判定也被这个假盒子带偏，拖拽拾到错误的层。
+ * 一律走 `stairRect`（由实际梯跑反推的 AABB）—— 与覆盖 / 碰撞 / 遮挡同源。
+ *
  * @param bottomY / topY 实体盒的上下沿（世界 y）。运动对象的 y 由落脚高度决定，不是 0。
  */
 export function rayObjectBox(
@@ -147,6 +154,19 @@ export function rayObjectBox(
   topY: number,
   padding = 0,
 ): number | null {
+  if (object.topShape === "stair") {
+    const r = stairRect(object);
+    return rayBoxEnter(
+      ray,
+      r.x - r.w / 2,
+      bottomY,
+      r.z - r.d / 2,
+      r.x + r.w / 2,
+      topY,
+      r.z + r.d / 2,
+      padding,
+    );
+  }
   const hw = object.footprint.w / 2;
   const hd = object.footprint.d / 2;
   if (!object.rotation) {

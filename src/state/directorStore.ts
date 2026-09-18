@@ -1195,7 +1195,15 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
         if (team && team.locked) return {};
         // 落位：定层高 → 按该层高分离（顺序见 engine/place 的 placeObject）。
         // 拖到平台上就叠上去（set）／站上去（agent），拖开就落回基准面。
-        const placed = placeObject(state, objectId, x, z, layerY, forceTerrain);
+        //
+        // **楼梯例外**：竖直落位看**坡脚（原点）脚下的那一层**，不看指针拾取到的那一层。
+        // 楼梯是跨接结构，指针通常悬在梯段正下方的**空地**上（拾取到 y = 0），
+        // 按指针落位就会"一拖就掉到地面"——而它的 origin 就是坡脚，坡脚踩在哪一层，
+        // 整条楼梯就在哪一层。传 `undefined` ⇒ `restingBaseY` 退回按 (x, z) 反查最高可站立面。
+        // （作者显式改高度仍走 Inspector / 高度手柄：那两条给的是 `patch.baseY`，
+        // 不经过这里。）
+        const layer = target?.topShape === "stair" ? undefined : layerY;
+        const placed = placeObject(state, objectId, x, z, layer, forceTerrain);
         const nx = placed.x;
         const nz = placed.z;
         const baseY = placed.baseY;
@@ -2288,7 +2296,10 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
         // 手绘路径 = 作者在说"这是楼梯"：顶面形状一并在**这个唯一写入点**改掉。
         // 新拖进来的「台阶」默认是平顶，少了这一步就是"画了不生效"。
         topShape: "stair",
+        // 带上 `stair` 里其余字段（尤其 `solid`）：`updateAsset` 是**浅合并**，
+        // 只给 `{ path }` 会把填充开关静默抹回缺省 —— 作者手绘一次路径，实心设置就没了。
         stair: {
+          ...object.stair,
           path: thin.map((p, i) => ({
             id: `SP_${stamp}_${i}`,
             x: round1(p.x),

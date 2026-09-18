@@ -64,6 +64,7 @@ import {
   STAIR_HANDLE_LIFT,
   STAIR_VISUAL_STEP,
   stairBounds,
+  stairFillBottom,
   stairHandleY,
   stairRunLength,
   stairRuns,
@@ -80,7 +81,7 @@ import {
   planStairLink,
 } from "../src/engine/stairLink";
 import { planStairWalk } from "../src/engine/stairWalk";
-import { hitStairPathPointScreen } from "../src/engine/pick";
+import { hitObjectRay, hitStairPathPointScreen } from "../src/engine/pick";
 import {
   AIRBORNE_EPS,
   airborneOf,
@@ -3255,6 +3256,129 @@ console.log("\n[33] 抽象楼梯（整体建模：坡度 + 总高 + 拐弯）");
           "§33 楼顶：到顶之后是**平走**（最后两段高度相同）",
           round6(ys[ys.length - 1]) === round6(ys[ys.length - 2]),
           true,
+        );
+      }
+    }
+  }
+
+  // ⑳ 「连台阶」生成的楼梯：**拾取盒 / 堆叠 / 拖拽落位**三处都必须按"它是一条跨接的折线"
+  //    来算，不能按 `footprint` 那个矩形 —— 楼梯的**原点是坡脚**，而 `d` 是整条折线的
+  //    水平长。作者报的三个现象同一个根：
+  //      · "对象列表里不显示"→ 它被判成"压在下层高台上"的堆叠子项，被折进那栋楼的行里；
+  //      · "老是莫名被选中"  → 拾取盒按 footprint 摆在坡脚上、还朝坡脚**身后**铺 run/2；
+  //                            圆柱兜底的抓取半径 = run/2（这里 ≈ 3.6m）更是"点哪儿都中"；
+  //      · "一选就掉到地面"  → 拖拽时竖直落位取了指针拾取到的那一层，而指针通常悬在
+  //                            梯段正下方的空地上（= 0）。
+  {
+    const low = {
+      ...box("T6", 0, 0, 4, 4, 3),
+      category: "building",
+      role: "set",
+    } as DirectorObject;
+    const high = {
+      ...box("T7", 12, 0, 6, 6, 5),
+      category: "building",
+      role: "set",
+    } as DirectorObject;
+    const world = scene([low, high], "terrain");
+    // 与 store 的 `commitStair` 落库同一份几何（刻意**不四舍五入**：把"坡脚与顶面相切"
+    // 这条判据逼到最严 —— 少了 `restsOn` 里那道楼梯闸，下面第一条就会翻成 true）。
+    const link = planStairLink(world, low, high, 12, 0, [], 1.8);
+    check("§33 连台阶：低台 → 高台（可连）", link.ok, true);
+    if (link.ok) {
+      const stair = {
+        id: "LNK2",
+        name: "台阶",
+        type: "prop",
+        category: "structure",
+        role: "set",
+        x: link.plan.start.x,
+        z: link.plan.start.z,
+        rotation: 0,
+        topShape: "stair",
+        stair: { path: link.plan.points.map((p, i) => ({ id: `lp${i}`, x: p.x, z: p.z })) },
+        footprint: { w: link.plan.width, d: link.plan.run, h: link.plan.rise },
+        baseY: link.plan.startY,
+        color: "#8b9bb0",
+      } as DirectorObject;
+      const world3 = scene([low, high, stair], "terrain");
+
+      // (a) 堆叠：坡脚确实踩在低台顶面上、AABB 也与低台重叠 —— 但楼梯是**跨接结构**，
+      //     不是"压在高台上的盒子"。判成堆叠就会：列表里被折进那栋楼的行（看着像
+      //     "不见了"）、拖那栋楼把它一起拽走（另一端拽脱）。
+      check("§33 连台阶：坡脚确实踩在低台顶面上（前提成立）", round6(objectBottom(stair)), round6(objectTop(low)));
+      check("§33 连台阶：不当「压在高台上」的堆叠子项", restsOn(stair, low), false);
+      check(
+        "§33 连台阶：列表不会把它折进那栋楼（stackParentMap 里没有它）",
+        stackParentMap(world3.objects).has("LNK2"),
+        false,
+      );
+      check(
+        "§33 连台阶：拖低台不会把台阶拽走（不在它的堆叠链里）",
+        stackChain(world3, "T6").some((o) => o.id === "LNK2"),
+        false,
+      );
+      // 反面：普通盒子（AABB 与顶面都成立）仍照旧堆叠 —— 这条规则没有被改宽。
+      check("§33 连台阶：普通盒子仍照旧堆叠（规则没有被改宽）", restsOn(box("ON", 0, 0, 2, 2, 1, 3), low), true);
+
+      // (b) 拾取盒 = 实际梯跑。旧的按 footprint 摆盒（中心在坡脚、朝身后也铺 run/2），
+      //     于是"站在坡脚身后几米的空地上点一下也选中楼梯"。
+      const down = new THREE.Vector3(0, -1, 0);
+      const behind = new THREE.Ray(new THREE.Vector3(stair.x, 20, stair.z - 3), down);
+      check(
+        "§33 连台阶：坡脚身后的空地不在拾取盒里",
+        rayObjectBox(behind, stair, objectBottom(stair), objectTop(stair), 0),
+        null,
+      );
+      check(
+        "§33 连台阶：坡脚身后的空地不会被「抓取圈」抢成选中楼梯",
+        hitObjectRay(world3, 0, behind, 0.7),
+        null,
+      );
+      const mid = new THREE.Ray(new THREE.Vector3((stair.x + link.plan.end.x) / 2, 20, stair.z), down);
+      check(
+        "§33 连台阶：梯段正中命中拾取盒（盒跟着实际梯跑走）",
+        rayObjectBox(mid, stair, objectBottom(stair), objectTop(stair), 0) !== null,
+        true,
+      );
+      check("§33 连台阶：梯段正中点选到它", hitObjectRay(world3, 0, mid, 0.7)?.object.id, "LNK2");
+
+      // (c) 拖拽落位：竖直位置看**坡脚脚下的那一层**（坡脚踩在哪一层，楼梯就在哪一层），
+      //     不看指针拾取到的层 —— 指针通常悬在梯段正下方的空地上（= 0），按它落位就是
+      //     "一拖就掉到地面"。store 的拖拽路径据此不传指针层（见 `moveObject`）。
+      check(
+        "§33 连台阶：拖拽落位 = 坡脚脚下的那一层（高度不变）",
+        round6(restingBaseY(world3, stair.x, stair.z, "LNK2") ?? -1),
+        round6(stair.baseY ?? -1),
+      );
+      check(
+        "§33 连台阶：若按指针层（梯段下方空地 = 0）落位 → 会掉到地面",
+        restingBaseY(world3, stair.x, stair.z, "LNK2", 0),
+        0,
+      );
+
+      // (d) **实心填充的下沿 = 地面**（作者报的"实心楼梯没有落地，应该是高度算错了"）。
+      //     坡脚踩在高台顶面上（baseY = 3）时，填充必须从 y = 0 砌起，而不是从坡脚砌起 ——
+      //     否则那条楔子悬在两栋楼之间。平地起的楼梯两者相等（逐像素不变）。
+      check("§33 连台阶：实心填充的下沿 = 地面（坡脚在高台顶面上也不例外）", stairFillBottom(stair), 0);
+      check("§33 连台阶：平地起的楼梯填充下沿 = 对象底面（0，逐像素不变）", stairFillBottom(box("FL", 0, 0, 2, 2, 1)), 0);
+      check(
+        "§33 连台阶：底面本身探到地面以下（拱 / 桥）时，按下探面砌起",
+        stairFillBottom({ ...box("AR", 0, 0, 2, 2, 1), bottom: -1 } as DirectorObject),
+        -1,
+      );
+
+      // (e) **与楼相接的楼梯不被水平分离顶开**。
+      //     楼梯的顶端锚点本来就在高楼墙内 `ANCHOR_INSET`，它的**真实** AABB 必然与那栋楼
+      //     重叠 —— 所以这里**不能**改用 `assetRect` 去判分离：实测会把楼梯从它连接的楼上
+      //     顶开约 2m（`x: 1.95 → 0.05`）。分离按 `footprint`（楼梯那个又窄又长的盒子）
+      //     恰好不碰到高楼，是"连接处允许相交"这条约定的落点，把它钉住。
+      {
+        const probe = separateSetAsset(world3.objects, "LNK2", stair.x, stair.z);
+        check(
+          "§33 连台阶：与高楼相接的楼梯不被水平分离顶开",
+          [round6(probe.x), round6(probe.z)],
+          [round6(stair.x), round6(stair.z)],
         );
       }
     }

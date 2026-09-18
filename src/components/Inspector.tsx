@@ -840,10 +840,12 @@ export function Inspector() {
                   const path = object.stair?.path ?? [];
                   const newId = () =>
                     `SP_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000)}`;
+                  // 改路径必须**带上 `stair` 里其余字段**：`updateAsset` 是浅合并，
+                  // 只给 `{ path }` 会把填充开关静默抹回缺省。
                   const patchPath = (next: Array<{ id: string; x: number; z: number }>) =>
-                    updateAsset(object.id, { stair: { path: next } });
-                  // 缺省 = 实心（旧行为）；关掉 = 只留踏板，楼梯悬空。
-                  const solid = object.stair?.solid !== false;
+                    updateAsset(object.id, { stair: { ...object.stair, path: next } });
+                  // 缺省 = **不填充**（悬空板）；显式 `solid: true` 才是实心（见 `StairSpec.solid`）。
+                  const solid = object.stair?.solid === true;
                   const patchSolid = (next: boolean) =>
                     updateAsset(object.id, { stair: { ...object.stair, solid: next } });
                   const bounds = stairBounds(object);
