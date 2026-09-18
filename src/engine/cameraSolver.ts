@@ -57,15 +57,74 @@ function framingDistance(framing: CameraFraming, distanceScale = 1): number {
   return FRAMING_DISTANCE[framing] * distanceScale;
 }
 
-const VIEW_HEIGHT: Record<CameraView, number> = {
-  ground: 0.35,
-  low: 0.9,
-  // 胸高：略低于眼平（眼平 1.7 / 演员视线 1.55），是最常用的「自然电影感」跟拍高度。
-  chest: 1.35,
-  eye_level: 1.7,
-  high: 4.5,
-  overhead: 0,
+/**
+ * 各「视角 View」的**名义俯仰角**（度，负 = 仰拍 / 机位低于注视点）。
+ *
+ * ## 为什么是角度，而不是绝对高度
+ *
+ * 这里原本是一张**高度**表（`VIEW_HEIGHT`：ground 0.35 / low 0.9 / chest 1.35 /
+ * eye_level 1.7 / high 4.5，单位米）。高度是个"半成品"：人看画面时判断的是**俯仰角**，
+ * 而 `角度 = atan((机位高 − 注视点高) / 水平距离)` —— 于是同一档随景别剧烈漂移：
+ *
+ * | | extCU（1.4m） | extWide（18m） |
+ * |---|---|---|
+ * | `high` | **+65°**（近乎俯拍） | +9°（略高） |
+ * | `ground` / `low` / `chest` / `eye_level` | −41° / −25° / −8° / +6° | −4° / −2° / −1° / +1° |
+ *
+ * 也就是说：**远景下那四档只差 1~5°，看着一模一样；而 `high` 在特写里根本不是"高机位"
+ * 而是俯拍。** 选项名与画面因此对不上 —— 这是把 View 换成角度的直接原因。
+ *
+ * 角度取值的依据：支点取 `锚线 + CAMERA_EYE_REF(1.7)`，在**最常用的 `medium`（6m）**上，
+ * 这一组角度换算出的机位高度**几乎逐值复现旧设计**（ground 0.45 / low 0.87 / chest 1.39 /
+ * eye_level 1.70 / high 4.70，旧值 0.35 / 0.9 / 1.35 / 1.7 / 4.5）—— 于是"换语义"的冲击
+ * 集中在**远景与特写**，而那正是旧语义出错的地方（旧 `high` 在特写里陡到 +65°，
+ * 名义 +30° 才是"高机位"该有的角度）。
+ *
+ * `overhead` 是唯一无法复现旧值的：旧式子 `高 = 景别距离 + 4` 意味着机位比"景别距离"还远，
+ * 而本模型里**机位到注视点的距离恒等于景别距离**，所以最高只能到 `支点 + 距离`
+ * （6m 处 7.6m，旧值 10m）。它两边都是近似正俯视，观感差别很小。
+ */
+export const VIEW_PITCH_DEG: Record<CameraView, number> = {
+  ground: -12,
+  low: -8,
+  chest: -3,
+  eye_level: 0,
+  high: 30,
+  // 近似正俯视：水平距离只剩 cos80° ≈ 0.17 倍，机位几乎在正上方。
+  overhead: 80,
 };
+
+/** 低机位不得低于目标脚下地面（米）：`ground` 在长焦远景下按角度推算会钻到地下。 */
+const VIEW_GROUND_FLOOR = 0.05;
+
+/**
+ * 由「视角 + 景别」算机位的**水平距离与高度**（高度相对注视点）。
+ *
+ * 两条式子合起来保证两件事同时成立：
+ * - **水平 = d·cosθ、高度 = 注视点 + d·sinθ** ⇒ 俯仰角恰为 θ，**与景别无关**；
+ * - 机位到注视点的**距离恒等于景别距离 d** ⇒ 选 High 不会顺带把主体缩小
+ *   （旧做法只给高度、水平距离固定，实际机位到主体的距离会变大、构图跟着变）。
+ *
+ * **唯一的破例：地面下限。** 长焦远景 + 强仰角在物理上做不到（`ground` 在 18m 外按 −12°
+ * 推算要站到地下 2m 去）。因此机位不得低于目标脚下地面 + `VIEW_GROUND_FLOOR`；被抬平时
+ * 实际角度比名义值平缓 —— 这是物理约束，不是 bug（远景本来就不可能有强仰角）。
+ *
+ * @param distance 景别距离（米，含 dolly 补偿）
+ * @param pivotY   眼平参照高度（世界米）= 锚线 + `CAMERA_EYE_REF` —— 角度以它为支点
+ * @param floorY   目标脚下地面（世界米），低机位的地面下限
+ */
+function viewPlacement(
+  view: CameraView,
+  distance: number,
+  pivotY: number,
+  floorY: number,
+): { horizontal: number; height: number } {
+  const rad = (VIEW_PITCH_DEG[view] * Math.PI) / 180;
+  return {
+    horizontal: distance * Math.cos(rad),
+    height: Math.max(floorY + VIEW_GROUND_FLOOR, pivotY + distance * Math.sin(rad)),
+  };
+}
 
 /* ------------------------------------------------- 相机体系相对化（Phase 6） */
 
@@ -76,11 +135,26 @@ const VIEW_HEIGHT: Record<CameraView, number> = {
 export const ACTOR_EYE_HEIGHT = 1.55;
 
 /**
+ * 机位仰角的**眼平参照高度**（米）：机位挂在这个高度上就算"平视"（`eye_level = 0°`）。
+ *
+ * 与 `ACTOR_EYE_HEIGHT`（1.55，主体的**视线** —— "看哪儿"）是两件事：这里是**机位**的参照
+ * —— "多高算与眼平"。取 1.7 是为了与既有设计对齐（旧 `VIEW_HEIGHT.eye_level` 就是 1.7），
+ * 于是换成角度语义之后：**`eye_level` 的机位高度与旧设计逐值相同**，`chest` / `low` / `high`
+ * 也在最常用的 `medium` 上几乎复现旧值（对照见 `VIEW_PITCH_DEG`）。
+ *
+ * **必须叠加在"锚线"上**（`锚线 + CAMERA_EYE_REF`）：锚线含跳跃弧线，跟拍跳起来的人时
+ * 支点才会跟着抬。若改用 `focusPoint`（"地面 + 视高"、**不含**弧线），跟拍会当场断掉 ——
+ * §29 钉的正是这条，本次改动的第一版就是这么挂的。
+ */
+export const CAMERA_EYE_REF = 1.7;
+
+/**
  * 相机体系必须**相对地面高程派生**，而不是用绝对世界米数。
  *
  * ## 为什么
  *
- * 在 Phase 5 之前，世界上唯一的"地面"就是 `y = 0`，于是 `VIEW_HEIGHT` 写绝对米数是对的。
+ * 在 Phase 5 之前，世界上唯一的"地面"就是 `y = 0`，于是当时用一张**绝对米数表**
+ * （旧的 `VIEW_HEIGHT`）是对的。
  * 有了地形 / 平台之后，`actor + 胸高` 这件事在平地与 3m 平台上不再等价：
  *
  * | 情形 | 绝对高度（旧） | 相对高度（新） |
@@ -95,9 +169,11 @@ export const ACTOR_EYE_HEIGHT = 1.55;
  *
  * ## 三条硬约束
  *
- * 1. **planar 下逐值不变**：planar 的 `standingHeightFor` 恒为 `object.baseY ?? 0`，
- *    而所有现有对象的 `baseY` 都是 undefined ⇒ `ground === 0` ⇒ 退化成原来的绝对米数。
- *    §28 是这条的回归守卫。
+ * 1. **视角是角度，不是高度**（2026-09-16 语义变更，**取代**了原来那条"planar 逐值不变"）：
+ *    机位高度由 `viewPlacement(view, 景别距离, 注视点, 地面)` 按**名义俯仰角**给出，
+ *    理由与取舍写在 `VIEW_PITCH_DEG` 上。**代价是明确的**：所有已有场景的机位都会重算
+ *    （planar 也一样 —— 这条旧不变式是有意放弃的，不是被弄坏了）。§28 的守卫也随之从
+ *    "等于旧的绝对米数"换成"实际俯仰角 = 名义角"。
  * 2. **纯函数**：只读 `state.objects` / `state.segments`（红线 10）。相机每帧可能被防抖
  *    采样十几次，这里绝不能有任何缓存外的状态。
  * 3. **与渲染同源**：站在地面上的对象用 `standingHeightFor`（渲染走的就是这条，
@@ -469,28 +545,32 @@ function placeStandard(
   droneLift: number,
   altitude: number,
   /**
-   * 机位高度的**基准线**（世界米）= 目标此刻的**实际高度**（含跳跃弧线 / 落差）。
+   * 机位高度的**地面基准线**（世界米）= 目标此刻的**实际高度**（含跳跃弧线 / 落差）。
    *
-   * 语义是「机位挂在目标的哪个高度上」：`lift = 0`（站在地上）时它就等于脚下地面高程 ⇒
-   * `ground + VIEW_HEIGHT` 与扩展前的绝对米数逐值一致；跳跃中 `lift > 0` ⇒
-   * 机位跟着一起抬（这才是"跟拍"，也是本 Phase 相对化**必须保住**的旧行为）。
+   * 现在它只干两件事：① 低机位的**地面下限**（`viewPlacement` 的 `floorY`）；
+   * ② 跳跃中 `lift > 0` ⇒ 下限随人抬升，人飞起来时机位不会留在原地。
+   *
+   * **机位高度本身不再由它派生** —— 视角已改为**名义俯仰角**，高度由
+   * `viewPlacement(view, 景别距离, 支点, lift)` 给出（理由见 `VIEW_PITCH_DEG`）。
    */
   lift = 0,
+  /**
+   * 俯仰角的**支点高度**（世界米）= 锚线 + `CAMERA_EYE_REF`；不给则退回注视点高度。
+   *
+   * 为什么不默认用注视点：`focusPoint` 的高度是"**地面** + 视高"，**不含**跳跃弧线；
+   * 支点必须锚在**锚线**上（含弧线），跟拍跳动的人时机位才会跟着抬 —— 否则跟拍当场断掉
+   * （§29 钉的就是这条）。只有 LOCATION 这种没有主体的情况才直接用注视点。
+   */
+  pivotY?: number,
 ): { position: Vec3; target: Vec3 } {
-  const baseDistance = framingDistance(framing, options.distanceScale ?? 1);
+  const distance = framingDistance(framing, options.distanceScale ?? 1);
+  const { horizontal, height } = viewPlacement(view, distance, pivotY ?? target[1], lift);
   const yaw = facing + ((SIDE_ANGLE[side] + (options.orbitDeg ?? 0)) * Math.PI) / 180;
-  let horizontal = baseDistance;
-  let height = lift + VIEW_HEIGHT[view] + droneLift + altitude + (options.craneHeight ?? 0);
-  if (view === "overhead") {
-    horizontal = baseDistance * 0.3;
-    height = lift + baseDistance + 4 + droneLift + altitude + (options.craneHeight ?? 0);
-  }
   const position: Vec3 = [
     target[0] + Math.sin(yaw) * horizontal,
-    // 注意**不能**写成 `target[1] + VIEW_HEIGHT[...]`：`target[1]` 是注视点高度
-    // （演员 = 脚下 + 1.55），直接相加会让每个视角凭空多抬一个眼高。
-    // 正确的关系是 `lift + VIEW_HEIGHT`，其中 lift 由调用方按「脚下地面 + 离地量」算出。
-    height,
+    // 升降类（Altitude / 升 Crane / Drone 平台）在基准高度上**继续叠加**：它们是作者的
+    // 显式意图，会顺带改变实际俯仰角 —— 与"View 的名义角"是两回事，不在这里做补偿。
+    height + droneLift + altitude + (options.craneHeight ?? 0),
     target[2] + Math.cos(yaw) * horizontal,
   ];
   return { position, target };
@@ -545,7 +625,8 @@ function placeCamera(
       const hfovH = 2 * Math.atan(Math.tan(vfov / 2) * aspectValue(state.aspectRatio));
       const fitDist = (radius + 2) / Math.tan(hfovH / 2);
       const baseDistance = framingDistance(framing, options.distanceScale ?? 1);
-      const horizontal = Math.max(baseDistance, fitDist);
+      // 群体跨度可能比景别距离更大，取大者，免得把人框出画外。
+      const distance = Math.max(baseDistance, fitDist);
       // 队伍朝向用锚点（members[0]）的行进方向，而非 targetId（可能是组 id，非对象）。
       const anchorId = groupMemberIds[0];
       const facing =
@@ -559,26 +640,24 @@ function placeCamera(
       // 机位与注视点一起抬上去，而不是把镜头留在平台下面）。
       const groupGround = groupGroundOf(state, groupMemberIds, time, cx, cz);
       const groupTarget: Vec3 = [cx, groupGround + 1.3, cz];
-      if (view === "overhead") {
-        const h = groupGround + framingDistance(framing) + 4 + droneLift + altitude + (options.craneHeight ?? 0);
-        position = [cx, h, cz + 0.001];
-        target = groupTarget;
-      } else {
-        const height = groupGround + VIEW_HEIGHT[view] + droneLift + altitude + (options.craneHeight ?? 0);
-        position = [
-          groupTarget[0] + Math.sin(yaw) * horizontal,
-          height,
-          groupTarget[2] + Math.cos(yaw) * horizontal,
-        ];
-        target = groupTarget;
-      }
+      // 与 OBJECT 分支**同一套**角度语义（`viewPlacement`）；支点 = 群体注视点。
+      // 原来这里给 overhead 单写了一个分支，角度化之后不再需要特例。
+      const { horizontal, height } = viewPlacement(view, distance, groupTarget[1], groupGround);
+      position = [
+        groupTarget[0] + Math.sin(yaw) * horizontal,
+        height + droneLift + altitude + (options.craneHeight ?? 0),
+        groupTarget[2] + Math.cos(yaw) * horizontal,
+      ];
+      target = groupTarget;
     } else {
       const t = focusPoint(state, targetId, time);
       // 取景朝向用「行进方向」而非瞬时朝向：后者含编队弹簧 / 绕障让位，会带着镜头乱转。
       const facing = travelHeading(state, targetId, time);
+      const obj = state.objects.find((o) => o.id === targetId);
+      const anchor = anchorLineOf(state, obj, t[0], t[2], time);
       ({ position, target } = placeStandard(
         state, camera, options, framing, view, side, t, facing, droneLift, altitude,
-        anchorLineOf(state, state.objects.find((o) => o.id === targetId), t[0], t[2], time),
+        anchor, anchor + CAMERA_EYE_REF,
       ));
     }
   } else {
@@ -586,10 +665,12 @@ function placeCamera(
     const t = isLocation ? sceneCenter(state) : focusPoint(state, targetId, time);
     // 同上：整队方向没变时，绕障的横向让位不该让机位转向。
     const facing = isLocation ? 0 : travelHeading(state, targetId, time);
-    // 目标锚线（脚下地面 + 离地量）→ 机位高度相对它派生。LOCATION 的锚点已经含地面，故不重复叠加。
-    const anchor = isLocation
-      ? 0
-      : anchorLineOf(state, state.objects.find((o) => o.id === targetId), t[0], t[2], time);
+    // 目标锚线（脚下地面 + 离地量）→ 低机位的**地面下限**；LOCATION 的锚点已含地面，故不重复叠加。
+    const targetObject = isLocation ? undefined : state.objects.find((o) => o.id === targetId);
+    const anchor = isLocation ? 0 : anchorLineOf(state, targetObject, t[0], t[2], time);
+    // 俯仰角的支点 = 锚线 + 眼平参照（跟拍跳起来的人时**跟着一起抬**，§29 钉住）；
+    // LOCATION 没有主体，直接用注视点。
+    const pivotY = isLocation ? t[1] : anchor + CAMERA_EYE_REF;
 
     // 过肩镜头（OTS）：机位置于前景演员 A 的斜后方，越过其肩膀拍主体 B。
     // 两人各自移动时机位自动跟随，始终保持过肩关系（肩在前景一侧、不挡住主体）。
@@ -641,12 +722,12 @@ function placeCamera(
         target = [b.x + rgx * shift, tAnchor + ACTOR_EYE_HEIGHT, b.z + rgz * shift];
       } else {
         ({ position, target } = placeStandard(
-          state, camera, options, framing, view, side, t, facing, droneLift, altitude, anchor,
+          state, camera, options, framing, view, side, t, facing, droneLift, altitude, anchor, pivotY,
         ));
       }
     } else {
       ({ position, target } = placeStandard(
-        state, camera, options, framing, view, side, t, facing, droneLift, altitude, anchor,
+        state, camera, options, framing, view, side, t, facing, droneLift, altitude, anchor, pivotY,
       ));
     }
   }
@@ -736,7 +817,7 @@ const CAMERA_AVOID_ITERS = 4;
  * - **纯函数、无状态**：只读 `state.objects` 与传进来的两点（红线 10）；
  * - **时间连续**：机位随目标连续移动 ⇒ 推出方向在盒内各点也分段连续；
  * - **planar 逐值不变**：planar 下 `maxStep = 0` ⇒ 对象都在 `y = 0` 起、身高 ≤ 3，
- *   而 `VIEW_HEIGHT.ground = 0.35` 的机位确实可能落进一个 h=3 的盒子……
+ *   而贴地的 `ground` 机位（离地 0.05m 起）确实可能落进一个 h=3 的盒子……
  *   —— 所以这里**必须**加 planar 短路，否则会改变现有场景的机位（§30 守卫这条）。
  *
  * 只处理"机位在盒内"，不处理"机位在盒外但视线被挡"：后者是**构图问题**，

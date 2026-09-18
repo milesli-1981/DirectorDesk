@@ -25,7 +25,6 @@ import {
   hitPath,
   hitPathPointScreen,
   hitStairPathPointScreen,
-  pathPolyline,
 } from "../engine/pick";
 import { nearestOnCamPath } from "../engine/cameraPath";
 import { baseHeading, formationForwardShift, formationSlotOf, objectFacing, objectPosition, routeObstaclesFor } from "../engine/solver";
@@ -39,9 +38,18 @@ import {
   pathGroundAt,
   snapElevation,
   standingHeightFor,
+  supportUnder,
 } from "../engine/ground";
 import { raycastGround } from "../engine/raycast";
-import { pathHeightAt, arcPolyline, arcEndHeights, arcActive } from "../engine/pathHeight";
+import {
+  pathHeightAt,
+  arcPolyline,
+  arcEndHeights,
+  arcActive,
+  heightProbe,
+  routePolyline,
+  segmentVertexY,
+} from "../engine/pathHeight";
 import {
   STAIR_HANDLE_LIFT,
   STAIR_TREAD_THICKNESS,
@@ -403,6 +411,122 @@ function capturePointer(event: ThreeEvent<PointerEvent>) {
  * （架在两栋楼之间时更是飘在半空），作者会说"这抓手在我没想到的地方"。与选中环 / 名字 /
  * 锁标同一个口径 —— 挂在对象原点上的装饰对楼梯一律改挂**几何中心**。
  */
+/* ---------------------------------------------- 瞬时坐标读数（调试） */
+
+/**
+ * **瞬时坐标读数**：把"求解器说他在哪 / 画在多高 / 脚下面是什么"直接写在画布上。
+ *
+ * ## 为什么要有它
+ *
+ * 三维里"看起来浮空"至少有三个来源，光看画面分不出来：
+ * 1. **位置不对** —— 求解器给的 `xz` 本身就不在楼梯上（人站在梯子旁边）；
+ * 2. **高度不对** —— 渲染高度比脚下那片地高（`y − 面` 就是悬空量）；
+ * 3. **脚下确实没面 / 面在别处** —— `y ≈ 面` 但那个面是你看不见的薄板或别的对象。
+ *
+ * 所以把三个数并列写出来，并**给出脚下那张面的主人**：
+ * - `xz` = `objectPosition`（与求解器 / 渲染同一份）；
+ * - `y`  = **渲染真正用的那个高度**（`pathHeightAt` + 骨盆抬升 + `pose.rootY`，即
+ *   `ActorView` 的 `groupRef.position.y`）；
+ * - `面` = **脚底正下方那张面**（`supportUnder(…, 上限 = 脚底)` 的最高面，附对象 id；
+ *   空 = 基准面 `y=0`）。上限刻意取脚底、不取 `baseY + maxStep` —— 后者在楼梯上会一直
+ *   卡在底层，读数会假报警（见那里的注释）；
+ * - `差` = `y − 面`。**明显不为 0 ⇒ ②；≈0 却看着悬空 ⇒ ③（看 `面@谁`）。**
+ *
+ * 只列**有段可动**的对象 —— 纯摆放的对象读数恒等于它的摆放层高，没有信息量。
+ * 读数是 DOM 覆盖层：只出现在导演视图，也不会被录进导出视频（与高度手柄同一取舍）。
+ */
+function ActorCoordReadout() {
+  const state = useDirectorStore((s) => s.state);
+  const time = useDirectorStore((s) => s.currentTime);
+  const show = useDirectorStore((s) => s.viewMode === "director");
+  const rows = useMemo(() => {
+    if (!show) return [];
+    return state.objects
+      .filter((o) => o.role !== "set" && state.segments.some((g) => g.object === o.id))
+      .map((o) => {
+        const p = objectPosition(state, o.id, time);
+        const owner = heightOwnerOf(state, o);
+        const y = pathHeightAt(state, owner, p.x, p.z, time);
+        const st = stanceOf(state, o.id, time, p.x, p.z);
+        const render = y + st.pelvisLift + (o.pose?.rootY ?? 0);
+        // 三条候选路径同时算出来：`y` 一定等于其中之一，于是"哪条在给它高度"一眼可见。
+        const hp = heightProbe(state, owner, o.id, p.x, p.z, time);
+        // 脚下那张面 = **不高于脚底**的最高可站立面。上限必须拿**脚底**当起点，不能借
+        // `stanceOf().surface` —— 那是"他一步迈得上去的面"（`baseY + maxStep` 封顶），
+        // 在楼梯上会一直卡在 baseY 那一层，读数会假报警。
+        const under = supportUnder(state, p.x, p.z, render + 0.05, 0.5, o.id);
+        const segs = state.segments
+          .filter((g) => g.object === o.id)
+          .sort((a, b) => a.timeStart - b.timeStart);
+        const active = segs.find((g) => time >= g.timeStart && time <= g.timeEnd);
+        return {
+          id: o.id,
+          x: p.x,
+          z: p.z,
+          render,
+          face: under.y,
+          faceId: under.supportId,
+          gap: render - under.y,
+          seg: active ? active.id : segs.length > 0 ? "段外" : "-",
+          baseY: o.baseY ?? 0,
+          h: o.footprint.h,
+          airborne: st.airborne,
+          // 三条候选高度 + 进度：`y` 必等于其一，读出来就知道是哪条路径在给高度。
+          pProfile: hp.profile,
+          pArc: hp.arc,
+          pPlain: hp.plain,
+          // `裸` = `pathHeightAt` 的原始返回值（`y` 里还加了骨盆抬升 / 姿势根偏移），
+          // `归属` = 高度取自哪个对象（编队时是队首）—— 这两者被偷换时现象同样是"浮空"。
+          raw: hp.value,
+          ownerId: owner.id,
+          plift: st.pelvisLift,
+          rootY: o.pose?.rootY ?? 0,
+          progress: hp.progress,
+          range: `${hp.timeStart}..${hp.timeEnd}`,
+          // 段上挂了弧线（跳跃）时，高度**不再**由脚下的面决定，而是由弧线 —— 浮空十有八九是它。
+          arc: active?.arc
+            ? `${active.arc.mode}${active.arc.apex !== undefined ? ` apex ${active.arc.apex}` : ""}` +
+              `${active.arc.from !== undefined || active.arc.to !== undefined ? ` ${active.arc.from ?? 0}..${active.arc.to ?? 1}` : ""}`
+            : null,
+        };
+      });
+  }, [state, time, show]);
+  if (!show || rows.length === 0) return null;
+  return (
+    <div className="actor-readout">
+      {/* 版本戳：看不到 `探 v3` 就说明页面跑的不是这份代码（没刷新 / 旧 bundle）。 */}
+      <div className="actor-readout-title">瞬时坐标 · t {time.toFixed(2)}s · 探 v3</div>
+      {rows.map((r) => {
+        const off = Math.abs(r.gap) > 0.25;
+        return (
+          <div className="actor-readout-row" key={r.id}>
+            {/* `离地` / `弧` 放最前面：它们是"高度不由脚下那张面决定"的两个原因，不能被裁掉。 */}
+            {r.airborne ? <span className="bad">离地 </span> : null}
+            {r.arc ? <span className="bad">弧 {r.arc} </span> : null}
+            <b>{r.id}</b> xz <i>{r.x.toFixed(2)},{r.z.toFixed(2)}</i>
+            {" · "}y <i className={off ? "bad" : ""}>{r.render.toFixed(2)}</i>
+            {" · "}面 <i>{r.face.toFixed(2)}@{r.faceId ?? "地面"}</i>
+            {" · "}差 <i className={off ? "bad" : ""}>{r.gap.toFixed(2)}</i>
+            {" · "}段 {r.seg} · baseY {r.baseY.toFixed(2)} · h {r.h.toFixed(2)}
+            {/* 决策行：`y` 必等于三者之一 —— 这一行直接说清是哪条路径在给高度。 */}
+            <div className="actor-readout-cands">
+              {"      "}
+              {r.ownerId !== r.id ? <span className="bad">归属 {r.ownerId} </span> : null}
+              裸 <i>{r.raw.toFixed(2)}</i>
+              {" · "}抬 <i>{r.plift.toFixed(2)}</i>
+              {" · "}根 <i>{r.rootY.toFixed(2)}</i>
+              {" · "}剖 <i>{r.pProfile.toFixed(2)}</i>
+              {" · "}弧 <i>{r.pArc === null ? "—" : r.pArc.toFixed(2)}</i>
+              {" · "}静 <i>{r.pPlain.toFixed(2)}</i>
+              {" · "}进度 <i>{r.progress.toFixed(2)}</i> ({r.range}s)
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function HeightHandle({
   object,
   onGrab,
@@ -1648,10 +1772,14 @@ function SegmentPaths() {
       if (hit && hit.seg === segment && hit.objects === objects && hit.worldMode === worldMode) {
         continue;
       }
-      const groundAt = (x: number, z: number) => pathGroundAt(state, segment.object, x, z);
+      // 行走高度折线：非弧线段走**沿路径从段首累进**的剖面（`routePolyline`，与演员身体的
+      // `pathHeightAt` 同源）；有弧线时由 `arcPolyline` 画成弓形（它内部同样回落到这条剖面）。
+      // 曾经这里用 `pathPolyline(segment, pathGroundAt)` —— 那是"每点独立 + 以 baseY 封顶"的
+      // 老规则：演员的 baseY 是路线起点那一层，一上楼梯就再也够不着梯面 ⇒ **线一头扎回地面**
+      // （作者报的"path 像是要掉下去"，而人其实走得上去）。
       const points = segment.arc
         ? arcPolyline(state, segment, segment.object)
-        : pathPolyline(segment, groundAt);
+        : routePolyline(state, segment, segment.object, POINT_MARKER_LIFT);
       cache.set(segment.id, {
         seg: segment,
         objects,
@@ -1836,8 +1964,11 @@ function EndpointMarker({ segment, which }: { segment: MoveSegment; which: "star
   );
   const x = which === "start" ? segment.startX : segment.endX;
   const z = which === "start" ? segment.startZ : segment.endZ;
-  // 只订阅"这一个点的地面高度"这个数字：地形变化时才重渲染，不是每次 state 变动都重渲染。
-  const groundY = useDirectorStore((s) => pathGroundAt(s.state, segment.object, x, z));
+  // 只订阅"这一个点的行走高度"这个数字：地形变化时才重渲染，不是每次 state 变动都重渲染。
+  // 高度走 `segmentVertexY`（沿路线从段首累进的剖面）—— 与路径线、`hitEndpointScreen` 同源。
+  const groundY = useDirectorStore((s) =>
+    segmentVertexY(s.state, segment, which === "start" ? 0 : -1),
+  );
   // 拖拽即时反馈（docs/3d/03 §6）：正在被拖的**这一个**端点，按可达性档位染色。
   // 选择器返回数字而不是对象，引用比较天然稳定。
   const tier = useDirectorStore((s) =>
@@ -1898,14 +2029,12 @@ function PointMarker({
   const chain = pathChain(segment);
   const previous = chain[index];
   const next = chain[index + 2];
-  // 圆盘 / 球心必须浮在**脚下那层地面**上；高度由 pathGroundAt 给，与 hitPathPointScreen 同源。
-  const groundY = useDirectorStore((s) => pathGroundAt(s.state, segment.object, point.x, point.z));
-  const prevY = useDirectorStore((s) =>
-    previous ? pathGroundAt(s.state, segment.object, previous.x, previous.z) : 0,
-  );
-  const nextY = useDirectorStore((s) =>
-    next ? pathGroundAt(s.state, segment.object, next.x, next.z) : 0,
-  );
+  // 圆盘 / 球心必须浮在**脚下那层地面**上；高度由 `segmentVertexY`（行走剖面）给，
+  // 与路径线、`hitPathPointScreen` 同源。折线顶点序 = [段首, 各路径点, 段尾]，
+  // 所以第 i 个路径点 = 顶点 `i + 1`。
+  const groundY = useDirectorStore((s) => segmentVertexY(s.state, segment, index + 1));
+  const prevY = useDirectorStore((s) => (previous ? segmentVertexY(s.state, segment, index) : 0));
+  const nextY = useDirectorStore((s) => (next ? segmentVertexY(s.state, segment, index + 2) : 0));
   const y = groundY + POINT_MARKER_LIFT;
   // 拖拽即时反馈（docs/3d/03 §6）：正在被拖的**这一个**路径点按档位染色。
   const tier = useDirectorStore((s) =>
@@ -2043,9 +2172,8 @@ function StairPathHandles() {
  */
 function HandoffBadge({ handoff, prev }: { handoff: Handoff; prev: MoveSegment }) {
   const setHandoffMode = useDirectorStore((s) => s.setHandoffMode);
-  const groundY = useDirectorStore((s) =>
-    pathGroundAt(s.state, prev.object, prev.endX, prev.endZ),
-  );
+  // 与前一段的**段尾把手**同源：它在哪一层，徽标就在哪一层（`segmentVertexY` 的 -1 = 段尾）。
+  const groundY = useDirectorStore((s) => segmentVertexY(s.state, prev, -1));
   const color =
     handoff.mode === "cut" ? "#ff7b91" : handoff.mode === "smooth" ? "#67a7ff" : "#f0a35a";
   const glyph = handoff.mode === "cut" ? "✕" : handoff.mode === "smooth" ? "◉" : "■";
@@ -4199,6 +4327,9 @@ export function WorldView() {
             3D 堆叠：松开恢复平面
           </div>
         ) : null}
+
+        {/* 瞬时坐标读数（调试）：位置 / 渲染高度 / 脚下那张面 —— 见 `ActorCoordReadout`。 */}
+        <ActorCoordReadout />
 
         {/* 画布内左侧悬浮工具条：视图切换 + 锁定 + 缩放 / 路径 / 相机选择，竖向排列。 */}
         <div className="view-floatbar">

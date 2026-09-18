@@ -199,6 +199,17 @@ export function pelvisLiftOf(
   z: number,
   yaw: number,
   pitch: number,
+  /**
+   * **他此刻实际站在多高**（= 渲染用的行走高度）。缺省退回 `baseY`（旧行为）。
+   *
+   * 必须传：双脚差分问的是"我脚下 / 前后脚底下那张面在哪"，起点高度得是**人现在这一层**，
+   * 不能是作者摆放时的 `baseY`。楼梯上两者差之毫厘谬以千里 —— 脚下那张面 5.66m，而
+   * `baseY + maxStep = 5.30 + 0.35 = 5.65`，**差 0.01 就被判成"够不着"⇒ 中点取到 0**，
+   * 前脚却落在旁边取到 5.3 ⇒ 抬升量 ≈ 5.62m，被加回渲染高度 ⇒ 人被抬高整整一个楼梯
+   * （实测：`pathHeightAt` 裸值 5.62、渲染 11.24 = 5.62 × 2）。这正是当年"楼梯上不去"
+   * 那个 `baseY` 封顶病，只是换到姿态层发作。
+   */
+  groundY?: number,
 ): number {
   if (!object || object.role === "set") return 0;
   const span = (object.footprint.d || 0.6) * FOOT_SPAN_RATIO;
@@ -206,9 +217,10 @@ export function pelvisLiftOf(
   const fx = Math.sin(yaw);
   const fz = Math.cos(yaw);
   const s = Math.sin(pitch);
-  const frontGround = topUnderfoot(state, object, x + fx * span, z + fz * span);
-  const backGround = topUnderfoot(state, object, x - fx * span, z - fz * span);
-  const midGround = topUnderfoot(state, object, x, z);
+  const base = groundY ?? object.baseY ?? 0;
+  const frontGround = topUnderfoot(state, object, x + fx * span, z + fz * span, base);
+  const backGround = topUnderfoot(state, object, x - fx * span, z - fz * span, base);
+  const midGround = topUnderfoot(state, object, x, z, base);
   // 抬升 lift 后，脚的世界高度 = midGround + lift + (旋转位移)，要求 ≥ 该处地面。
   //   front: midGround + lift − span·s ≥ frontGround  ⇒  lift ≥ frontGround − midGround + span·s
   //   back : midGround + lift + span·s ≥ backGround   ⇒  lift ≥ backGround  − midGround − span·s
@@ -218,15 +230,20 @@ export function pelvisLiftOf(
   return Math.max(needFront, needBack, 0);
 }
 
-/** (x,z) 处脚下够得着的最高的面（用该对象自己的能力表，排除自身）。 */
+/**
+ * (x,z) 处脚下够得着的最高的面（用该对象自己的能力表，排除自身）。
+ *
+ * @param fromY **从多高往下够**。双脚差分必须传"人此刻实际站的那层"（见 `pelvisLiftOf`
+ * 的 `groundY`）；用 `baseY` 会在楼梯上把真实的那张面判成够不着。
+ */
 function topUnderfoot(
   state: DirectorState,
   object: DirectorObject,
   x: number,
   z: number,
+  fromY: number,
 ): number {
   const loco = locomotionOf(state, object);
-  const fromY = object.baseY ?? 0;
   return supportUnder(state, x, z, fromY, loco.maxStep, object.id).y;
 }
 
@@ -281,7 +298,14 @@ export function stanceOf(
   const pitch = isVehicle ? basePitch + arcPitchOf(state, objectId, time) : basePitch;
   // 载具四轮贴地：**不做骨盆高度自适应** —— 车轴位置是刚体，
   // 不该为"前后脚高差"抬车身（那会让车悬浮）。
-  const pelvisLift = isVehicle ? 0 : pelvisLiftOf(state, object, x, z, yaw, pitch);
+  //
+  // 双脚差分的起点必须是**他此刻实际站的那一层**（与渲染同源），不能是 `baseY`：
+  // 楼梯上脚下那张面比 `baseY + maxStep` 高那么一点点就会被判成"够不着"、中点取到 0，
+  // 抬升量于是等于整个楼梯的高度 —— 人被画到两倍高（见 `pelvisLiftOf` 的 `groundY`）。
+  const walkY = pathHeightAt(state, object, x, z, time);
+  const pelvisLift = isVehicle
+    ? 0
+    : pelvisLiftOf(state, object, x, z, yaw, pitch, walkY);
   const { airborne, lift } = airborneOf(state, object, x, z, time);
   return { surface, pitch, roll, pelvisLift, airborne, lift };
 }

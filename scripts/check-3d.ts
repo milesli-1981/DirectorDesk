@@ -42,7 +42,13 @@ import {
   JUMP_EASE,
   rewriteArcApex,
 } from "../src/engine/arc";
-import { pathHeightAt, segmentProgressAt, arcActive } from "../src/engine/pathHeight";
+import {
+  pathHeightAt,
+  segmentProgressAt,
+  arcActive,
+  routePolyline,
+  segmentVertexY,
+} from "../src/engine/pathHeight";
 import { objectsOnTop, restsOn, settleStack, stackChain, translateStack, stackParentMap, isStackBottom } from "../src/engine/stack";
 import { arraySlots, arrayCount, ArraySpec } from "../src/engine/array";
 import {
@@ -58,7 +64,7 @@ import {
   worstTier,
 } from "../src/engine/reach";
 import { CAMERA_EYE_REF, cameraAnchorHeight, solveCamera, VIEW_PITCH_DEG } from "../src/engine/cameraSolver";
-import { objectPosition } from "../src/engine/solver";
+import { objectPosition, routeObstaclesFor } from "../src/engine/solver";
 import {
   helixStairPath,
   STAIR_HANDLE_LIFT,
@@ -72,7 +78,7 @@ import {
   stairTreads,
   stairWalkPathOf,
 } from "../src/engine/stair";
-import { simplifyPath } from "../src/engine/path";
+import { segmentRoutePoints, simplifyPath } from "../src/engine/path";
 import { ObjectAction, objectActions } from "../src/engine/objectActions";
 import {
   DEFAULT_STAIR_WIDTH,
@@ -3381,8 +3387,328 @@ console.log("\n[33] 抽象楼梯（整体建模：坡度 + 总高 + 拐弯）");
           [round6(stair.x), round6(stair.z)],
         );
       }
-    }
-  }
+
+      // (f) **离地量只来自弧线**：楼梯上行走（无弧线）绝不能被判成"离地"。
+      //     旧公式 `pathHeightAt − standingHeightFor` 写于"无弧线分支 = 瞬时对齐"的时代
+      //     （两者相等 ⇒ 恒 0）；无弧线分支改成**累进剖面**之后，楼梯上剖面合法地高出被
+      //     `baseY + maxStep` 封顶的 `standingHeightFor`，差值 = 半条楼梯的高度 —— 被当成
+      //     离地量又加回渲染高度 ⇒ 人被画到两倍高（作者实测：裸 5.62、渲染 11.24 = 5.62×2）。
+      {
+        const walker = actor("WK9", link.plan.start.x, link.plan.start.z, link.plan.startY);
+        const wseg: MoveSegment = {
+          ...seg("WS9", "WK9", [link.plan.start.x, link.plan.start.z], [link.plan.end.x, link.plan.end.z], {
+            timeStart: 0,
+            timeEnd: 6,
+          }),
+          points: [],
+        };
+        const world5: DirectorState = { ...scene([low, high, stair, walker], "terrain"), segments: [wseg] };
+        const wp = objectPosition(world5, "WK9", 3); // 段中途 = 楼梯中段
+        const air = airborneOf(world5, walker, wp.x, wp.z, 3);
+        check("§33 连台阶：楼梯上行走离地量 = 0（不把剖面当跳跃）", round6(air.lift), 0);
+        check("§33 连台阶：楼梯上行走 airborne = false", air.airborne, false);
+        // 骨盆抬升（双脚差分）不把人抬走：起点必须是"人此刻那一层"，用 `baseY` 会把脚下
+        // 那张面判成够不着 ⇒ 抬升量 ≈ 整个楼梯的高度 ⇒ 人被画到两倍高。
+        const stW = stanceOf(world5, "WK9", 3, wp.x, wp.z);
+        check("§33 连台阶：楼梯上骨盆抬升 ≈ 0（不把人抬走）", stW.pelvisLift < 0.35, true);
+        // **坡脚（最底那一级）才是真凶的现场**：脚下那张面 5.66m，而 `baseY + maxStep =
+        // 5.30 + 0.35 = 5.65` —— 差 0.01 就被判成"够不着"，中点取到 0，而前脚落在旁边
+        // 还能取到平台顶 ⇒ 抬升量 ≈ 整个楼梯的高度 ⇒ 人被画到两倍高（作者实测 5.62 → 11.24）。
+        const wp0 = objectPosition(world5, "WK9", 0.4);
+        const st0 = stanceOf(world5, "WK9", 0.4, wp0.x, wp0.z);
+        check(
+          "§33 连台阶：坡脚处骨盆抬升 ≈ 0（抬升量不把人抬到两倍高）",
+          st0.pelvisLift < 0.35,
+          true,
+        );
+        // 反面：真跳跃（非平弧）仍给出离地量 —— 这条规则没有被顺手改没。
+        const jump: MoveSegment = {
+          ...seg("WJ9", "WK9", [low.x, low.z], [low.x + 4, low.z], { timeStart: 0, timeEnd: 2 }),
+          points: [],
+          arc: { mode: "parabola", apex: 2, from: 0, to: 1 } as MoveSegment["arc"],
+        };
+        const world6: DirectorState = { ...world5, segments: [jump] };
+        const jp = objectPosition(world6, "WK9", 1);
+        check(
+          "§33 连台阶：真跳跃仍有离地量（规则没有被改没）",
+          airborneOf(world6, walker, jp.x, jp.z, 1).lift > 0.5,
+          true,
+        );
+      }
+        }
+
+        // ㉑ 走楼梯那条**路线画在多高** —— 必须与身体的行走高度同源。
+        //
+        // 作者报的现象："人确实走得过去，但显示的 path 很奇怪，像是要掉下去"。
+        // 根因：身体的高度早就是"沿路线从段首累进"（`progressiveGroundAt`），而画布上的线、
+        // 路径点的圆盘、起点 / 终点的球仍走"每点独立 + 以 `baseY` 封顶"的老规则 —— 演员的
+        // `baseY` 是路线起点那一层（低台顶面 3 m），楼梯面一旦高出 `baseY + maxStep`（3.35）
+        // 就再也够不着 ⇒ **人在升、线一头扎回地面 0**。这里把"线 / 球 = 身体"钉住。
+        {
+        const lowT = { ...box("TL1", 0, 0, 8, 8, 3), category: "building", role: "set" } as DirectorObject;
+        const highT = { ...box("TH1", 14, 0, 8, 8, 6), category: "building", role: "set" } as DirectorObject;
+        const worldA = scene([lowT, highT], "terrain");
+        const linkA = planStairLink(worldA, lowT, highT, 14, 0, [], 1.8);
+        check("§33 路线高度：两座高台之间可连台阶", linkA.ok, true);
+        if (linkA.ok) {
+        const stairA = {
+          id: "LNK3",
+          name: "台阶",
+          type: "prop",
+          category: "structure",
+          role: "set",
+          x: linkA.plan.start.x,
+          z: linkA.plan.start.z,
+          rotation: 0,
+          topShape: "stair",
+          stair: { path: linkA.plan.points.map((p, i) => ({ id: `lq${i}`, x: p.x, z: p.z })) },
+          footprint: { w: linkA.plan.width, d: linkA.plan.run, h: linkA.plan.rise },
+          baseY: linkA.plan.startY,
+          color: "#8b9bb0",
+        } as DirectorObject;
+        // 演员站在低台顶面上（这一层就是路线起点层）。
+        const walker = actor("AX1", 2, 0, 3);
+        const worldB = scene([lowT, highT, stairA, walker], "terrain");
+        const up = planStairWalk(worldB, stairA, walker, "up");
+        check("§33 路线高度：能规划出「走上去」的路线", up.ok, true);
+        if (up.ok) {
+          const route = up.plan.points;
+          const segA: MoveSegment = {
+            ...seg("sUPX", "AX1", [route[0].x, route[0].z], [route[route.length - 1].x, route[route.length - 1].z], {
+              timeEnd: 10,
+            }),
+            points: route.slice(1, -1).map((p, i) => ({
+              id: `up${i}`,
+              type: "path" as const,
+              shape: "LINE" as const,
+              x: p.x,
+              z: p.z,
+            })),
+          };
+          // 与 store 的 `assignStairWalk` 同一件事：路线起点层高写进演员的 baseY。
+          const walkerAt = { ...walker, baseY: up.plan.startY } as DirectorObject;
+          const worldC: DirectorState = {
+            ...worldB,
+            objects: worldB.objects.map((o) => (o.id === "AX1" ? walkerAt : o)),
+            segments: [segA],
+          };
+          const line = routePolyline(worldC, segA, "AX1", 0);
+          const ys = line.map((p) => p[1]);
+          // ① **不扎回地面**：整条线不许低于起点层（老实现的最低点 = 0，而梯面在 3→6）。
+          check(
+            "§33 路线高度：线上任何一点都不低于起点层（不扎回地面）",
+            Math.min(...ys) >= up.plan.startY - 0.05,
+            true,
+          );
+          // ② 上楼梯 = 沿程单调不减。
+          check("§33 路线高度：沿程单调不减", ys.every((y, i) => i === 0 || y >= ys[i - 1] - 1e-6), true);
+          // ③ 末端正好落在高台顶面（6 m）。
+          check("§33 路线高度：末端到达高台顶面", Math.abs(ys[ys.length - 1] - 6) <= 0.05, true);
+          // ④ **线 = 身体**（同源）：中途两边的差 ≤ 一个剖面子步（0.3m 采样在 26° 坡上的抬升）。
+          const mid = Math.floor(ys.length / 2);
+          const midT = (segA.timeStart + segA.timeEnd) / 2;
+          check(
+            "§33 路线高度：线高 = 身体高（同源）",
+            Math.abs(ys[mid] - pathHeightAt(worldC, walkerAt, line[mid][0], line[mid][2], midT)) <= 0.15,
+            true,
+          );
+          // ⑤ 端点球与线同源（屏幕命中吃同一份，否则"看得见点不中"）。
+          check(
+            "§33 路线高度：终点球的球心 = 高台顶面（球也浮在梯面上）",
+            Math.abs(segmentVertexY(worldC, segA, -1) - 6) <= 0.05,
+            true,
+          );
+          // ⑥ **逐帧不悬空**：段内每个采样点"画在多高"都必须等于它**脚下那片地**
+          //    （`supportUnder` 的最高面），且脚下确实有面 —— 这正是"飘到外面去"的反面。
+          let worstGap = 0;
+          let offSurface = 0;
+          for (let i = 0; i <= 40; i += 1) {
+            const t = segA.timeStart + ((segA.timeEnd - segA.timeStart) * i) / 40;
+            const p = objectPosition(worldC, "AX1", t);
+            const under = supportUnder(worldC, p.x, p.z, Number.POSITIVE_INFINITY, 0, "AX1");
+            if (under.supportId === null) offSurface += 1;
+            worstGap = Math.max(worstGap, Math.abs(pathHeightAt(worldC, walkerAt, p.x, p.z, t) - under.y));
+          }
+          check("§33 路线高度：段内每一帧脚下都有面（不走空）", offSurface, 0);
+          check("§33 路线高度：每帧高度 = 脚下那片地（差 ≤ 0.25m）", worstGap <= 0.25, true);
+          }
+          }
+          }
+
+          // ㉒ **段开始之前**：人还在自己的摆放位置上，高度必须按**脚下**算 ——
+          // 不能拿"还没走的那一段"的剖面（那是**路线起点**那一层）。
+          //
+          // 作者报的现象："人物过楼梯时有一瞬是飘到外面去的"。实测复现：演员摆放在两栋楼之间的
+          // 地面上（(7, 0)，头顶就是梯段），路线起点在 3 m 高的低台顶面上 —— 老实现段开始之前
+          // 就把他画在 3.00，于是**悬在空地上方 3 m**（截图里那一瞬）；段一开始又跳到路线起点。
+          // 根因：`steppedGroundAt` 用 `segmentNear`（时间上最近的那段）取剖面，而剖面第 0 点是
+          // 路线起点 —— 段还没开始就被按"已经在起点上"画了。
+          {
+          const lowT = { ...box("TL2", 0, 0, 8, 8, 3), category: "building", role: "set" } as DirectorObject;
+          const highT = { ...box("TH2", 14, 0, 8, 8, 6), category: "building", role: "set" } as DirectorObject;
+          const worldA = scene([lowT, highT], "terrain");
+          const linkA = planStairLink(worldA, lowT, highT, 14, 0, [], 1.8);
+          check("§33 段前高度：两座高台之间可连台阶", linkA.ok, true);
+          if (linkA.ok) {
+          const stairA = {
+          id: "LNK4",
+          name: "台阶",
+          type: "prop",
+          category: "structure",
+          role: "set",
+          x: linkA.plan.start.x,
+          z: linkA.plan.start.z,
+          rotation: 0,
+          topShape: "stair",
+          stair: { path: linkA.plan.points.map((p, i) => ({ id: `lr${i}`, x: p.x, z: p.z })) },
+          footprint: { w: linkA.plan.width, d: linkA.plan.run, h: linkA.plan.rise },
+          baseY: linkA.plan.startY,
+          color: "#8b9bb0",
+          } as DirectorObject;
+          // 演员摆在**两栋楼之间的地面上**（头顶就是梯段）；路线起点在低台顶面（3 m）。
+          const walker = actor("AX2", 7, 0);
+          const worldB = scene([lowT, highT, stairA, walker], "terrain");
+          const up = planStairWalk(worldB, stairA, walker, "up");
+          check("§33 段前高度：能规划出「走上去」的路线", up.ok, true);
+          if (up.ok) {
+          // 与 store 的 `assignStairWalk` 一样：只写 baseY（**不动**演员的摆放位置）。
+          const walkerAt = { ...walker, baseY: up.plan.startY } as DirectorObject;
+          const route = up.plan.points;
+          const segA: MoveSegment = {
+            ...seg("sUPY", "AX2", [route[0].x, route[0].z], [route[route.length - 1].x, route[route.length - 1].z], {
+              timeStart: 0.5,
+              timeEnd: 5,
+            }),
+            points: [],
+          };
+          const worldC: DirectorState = {
+            ...worldB,
+            objects: worldB.objects.map((o) => (o.id === "AX2" ? walkerAt : o)),
+            segments: [segA],
+          };
+          const before = objectPosition(worldC, "AX2", 0.2);
+          const at = objectPosition(worldC, "AX2", 0.6);
+          check(
+            "§33 段前高度：段开始之前人在自己位置上、按脚下那片地画（不悬空）",
+            [
+              round6(before.x),
+              round6(before.z),
+              round6(pathHeightAt(worldC, walkerAt, before.x, before.z, 0.2)),
+            ],
+            [7, 0, 0],
+          );
+          check(
+            "§33 段前高度：段一开始就落到路线起点那一层",
+            [
+              Math.abs(at.x - route[0].x) < 0.5 && Math.abs(at.z - route[0].z) < 0.5,
+              round6(pathHeightAt(worldC, walkerAt, at.x, at.z, 0.6)),
+            ],
+            [true, 3],
+          );
+          }
+          }
+          }
+
+          // ㉓ **高度必须跟着"求解器挑的那一段"走**：两段重叠 / 数组顺序 ≠ 时间顺序时，
+          // 位置与高度必须来自**同一段** —— 否则就是"位置在这段的终点、高度按那段的起点算"，
+          // 表现正是作者截的"人浮在半空"。
+          //
+          // 构造：演员先在地面走一段（0→5s），再从 6m 高台"走下来"（5→8s，起点层高 6）。
+          // 两段在 t=5 重叠；`segments` 数组里把**时间靠后**的那段放在前面（这正是两条出错路径
+          // 的分叉点：求解器按时间排序挑、老的高度按数组顺序挑）。t=5 时：
+          //   · 位置 = 早那段的终点 (20,0)，脚下是地面（0）；
+          //   · 老实现的高度取自后那段的 profile[0] = 高台顶面（6）⇒ 凭空高出 6m（浮空）。
+          {
+          const plate = box("PH1", 0, 0, 8, 8, 6);
+          // 摆放层高 6 = "从高台走下来"时 store 写进去的那个 baseY（`assignStairWalk`）。
+          const hiker = actor("AX3", 20, 0, 6);
+          const down: MoveSegment = {
+            ...seg("sL1", "AX3", [0, 0], [20, 4], { timeStart: 5, timeEnd: 8 }),
+            points: [],
+            // **后那一段上挂着一条旧弧线（跳跃）** —— 这正是作者现场的形状：段上残留的跳跃。
+            // 老实现 `activeSegmentAt` 按 `state.segments` 的**数组顺序**挑段，于是弧线分支
+            // 拿它当输入（起跳面 = 高台顶面 6m）⇒ 位置在地面上、人却被抬到 6m 高。
+            arc: { mode: "parabola", apex: 4, from: 0, to: 1 } as MoveSegment["arc"],
+          };
+          const early: MoveSegment = {
+          ...seg("sE1", "AX3", [12, 0], [20, 0], { timeStart: 0, timeEnd: 5 }),
+          points: [],
+          };
+          // 数组顺序 **故意** 与时间顺序相反。
+          const world: DirectorState = { ...scene([plate, hiker], "terrain"), segments: [down, early] };
+          const p = objectPosition(world, "AX3", 5);
+          const under = supportUnder(world, p.x, p.z, Number.POSITIVE_INFINITY, 0, "AX3");
+          check(
+          "§33 重叠段：位置与高度取自同一段（不浮空）",
+          [round6(p.x), round6(p.z), round6(pathHeightAt(world, hiker, p.x, p.z, 5)), round6(under.y)],
+          [20, 0, 0, 0],
+          );
+          // 反面：真的进到"后那一段"里之后，弧线**该生效就生效**（= 用驱动段的起跳面 6m，
+          // 而不是被老实现那样把弧线错挂在前一段上）。这两条合起来把"弧线跟着驱动段走"钉死：
+          // 前一条（t=5，仍归早那段）必须是 0，这一条（t=5.01，归后那段）必须是 6。
+          const p2 = objectPosition(world, "AX3", 5.01);
+          check(
+            "§33 重叠段：进段后弧线按驱动段生效（起跳面 = 高台 6m）",
+            Math.abs(pathHeightAt(world, hiker, p2.x, p2.z, 5.01) - 6) <= 0.1,
+            true,
+          );
+          }
+
+          // ㉔ **位置与高度必须走同一条线**：路线被障碍掰弯（绕行）时，绕行折线比作者折线长 ——
+          // 两条线各算一遍，"同一条弧长分数"就落在两个地方：位置在绕行线上（偏后）、高度在原折线上
+          // （偏前）⇒ 人被画到路线**前面**的高度上。
+          //
+          // 作者现场实测：人还在梯子起点（脚下那张面 5.66m），渲染高度已经是 **11.18m**（差 5.52m）——
+          // 就是"瞬时坐标"读数里那个红色的 `差`。修法：剖面沿 `solverRoute`（= 求解器实际走的那条，
+          // 见 pathHeight 的 `solverRoute`）累进。
+          {
+          // 45° 斜坡（人能走上去  {
+          // 45° 斜坡（人能走上去），中间横一堵 3m 宽的墙 ⇒ 路线必须从旁边绕过去（绕行量 ≥ 1m，
+          // 这样"两条线各算一遍"的高度差才会超过 0.25m 的判据 —— 否则这条守卫是空的）。
+          const ramp = { ...box("RP1", 0, 10, 8, 20, 20), topShape: "ramp" } as DirectorObject;
+          const wall = box("WL1", 0, 6, 5, 6, 30);
+          const hiker = actor("AX4", 0, 0);
+          const segR: MoveSegment = {
+            ...seg("sRISE", "AX4", [0, 0], [0, 20], { timeEnd: 10 }),
+            points: [],
+          };
+          const world: DirectorState = {
+            ...scene([ramp, wall, hiker], "terrain"),
+            segments: [segR],
+          };
+          // 前提：这条路**真的**被掰弯了（否则这条守卫就是空的）。
+          const avoided = segmentRoutePoints(segR, routeObstaclesFor(world, segR));
+          let avoidLen = 0;
+          for (let i = 1; i < avoided.length; i += 1) {
+            avoidLen += Math.hypot(avoided[i].x - avoided[i - 1].x, avoided[i].z - avoided[i - 1].z);
+          }
+          check(
+            "§33 绕行：路线确实被判成绕行（前提成立）",
+            avoidLen > Math.hypot(segR.endX - segR.startX, segR.endZ - segR.startZ) + 1,
+            true,
+          );
+
+          // 每帧：渲染高度必须 ≈ 脚下那张面（老实现按原折线算高度，会高出斜着的那一段）。
+          let worst = 0;
+          let worstT = 0;
+          for (let i = 0; i <= 60; i += 1) {
+            const t = segR.timeStart + ((segR.timeEnd - segR.timeStart) * i) / 60;
+            const p = objectPosition(world, "AX4", t);
+            const under = supportUnder(world, p.x, p.z, Number.POSITIVE_INFINITY, 0, "AX4");
+            const gap = Math.abs(pathHeightAt(world, hiker, p.x, p.z, t) - under.y);
+            if (gap > worst) {
+              worst = gap;
+              worstT = t;
+            }
+          }
+          console.log(`  （绕行量 ${(avoidLen - Math.hypot(segR.endX - segR.startX, segR.endZ - segR.startZ)).toFixed(2)}m，最大偏差 ${worst.toFixed(2)}m @t=${worstT.toFixed(1)}）`);
+          check("§33 绕行：位置与高度走同一条线（≤ 0.25m）", worst <= 0.25, true);
+          }
+          }
+
+
+
+
 }
 
 console.log("\n[34] 内容末尾：报数必须同时报名（「内容到 Xs」是谁顶的）");

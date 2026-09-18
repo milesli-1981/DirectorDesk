@@ -2258,6 +2258,15 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
         patch.endX = pts[pts.length - 1].x;
         patch.endZ = pts[pts.length - 1].z;
       }
+      // **整条路线被重写 ⇒ 弧线（跳跃）必须丢掉**：`arc.from / to` 是**这条路线**的里程分数，
+      // 路线一换它就指向别的地方了。而"走上去 / 走下来"正是**复用演员最后那条 MOVE 段**来写的
+      // （见 `assignStairWalk`），于是上一次跳跃的弧线会原样留在楼梯步行的段上 ——
+      // 表现就是"人一边走楼梯、一边按旧弧线飞起来"：作者现场实测渲染高度 11.18m、
+      // 而脚下那张面只有 5.66m（"瞬时坐标"读数里的红色 `差`）。
+      // 注意区分：**拖一个点 / 端点**（`movePathPoint` / `moveEndpoint`）不动弧线 ——
+      // 那是同一条路线的微调，里程分数仍然有意义。
+      patch.arc = undefined;
+      patch.arcAlways = undefined;
       patchSegment(segmentId, patch);
     },
 

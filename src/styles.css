@@ -3294,6 +3294,51 @@ header .actions button {
   box-shadow: none;
 }
 
+/* ---- 画布左上角：瞬时坐标读数（调试） ----
+   三维里"看着浮空"有三个来源（位置不对 / 高度不对 / 脚下那张面不在你以为的地方），
+   把这三个数并列写出来最快分清：`差` = 渲染高度 − 脚下那张面；明显不为 0 时标红。
+   纯读数，不接指针（pointer-events: none）—— 底下该怎么编辑还怎么编辑。 */
+.actor-readout {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 13;
+  max-width: calc(100% - 24px);
+  padding: 6px 9px;
+  border: 1px solid var(--ap-sep, #27313b);
+  border-radius: 8px;
+  background: rgba(13, 18, 24, 0.84);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  color: var(--ap-text-2, #cbd7e3);
+  font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.actor-readout-title {
+  margin-bottom: 2px;
+  color: var(--ap-text-3, #8b98a5);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+}
+
+/* 决策行：三条候选高度 + 进度（`y` 必等于其一）—— 缩进 + 更暗，读起来是上一行的注脚。 */
+.actor-readout-cands {
+  color: var(--ap-text-3, #8b98a5);
+}
+
+.actor-readout-row i {
+  font-style: normal;
+  color: #e6eef6;
+}
+
+.actor-readout-row .bad {
+  color: #ff9d6a;
+  font-weight: 700;
+}
+
 /* 画布上方的「Shift 3D 堆叠」提示条。只在平面模式下按住 Shift 时出现。
    压在画布顶端居中：视线正好落在拖拽的那一块区域，不用移开眼睛找状态。 */
 .shift-stack-badge {

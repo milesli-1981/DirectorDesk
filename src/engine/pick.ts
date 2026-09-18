@@ -12,17 +12,12 @@ import { nearestOnPath, samplePath } from "./path";
 import { objectPosition } from "./solver";
 import { STAIR_HANDLE_LIFT, stairHandleY } from "./stair";
 import { solveCamera } from "./cameraSolver";
-import {
-  ENDPOINT_MARKER_LIFT,
-  POINT_MARKER_LIFT,
-  objectBottom,
-  pathGroundAt,
-  standingHeightFor,
-} from "./ground";
+import { ENDPOINT_MARKER_LIFT, POINT_MARKER_LIFT, objectBottom, standingHeightFor } from "./ground";
+import { segmentVertexY } from "./pathHeight";
 import { rayObjectBox } from "./raycast";
 
-/** 路径标记离地高度不再写死：改为 `pathGroundAt + LIFT`，由 ground.ts 统一给出。
- *  原因见 ground.ts `pathGroundAt` 的注释 —— 渲染与拾取必须同源。 */
+/** 路径标记离地高度不再写死：改为「该点的行走高度（`segmentVertexY`）+ LIFT」。
+ *  **渲染与拾取必须同源** —— 高度取错的那一侧会让标记"看得见却点不中"。 */
 
 export interface ObjectHit {
   object: DirectorObject;
@@ -274,7 +269,8 @@ export function hitObject(
  * 以球心为准、按深度把像素阈值折算成世界长度后，鼠标离图形的像素距离就是评分，
  * 相机远近、俯仰、画布缩放都不再改变手感。
  *
- * 标记的球心高度由 `pathGroundAt + LIFT` 给出 —— 与渲染同源，见 ground.ts 的说明。
+ * 标记的球心高度由「该点的行走高度 + LIFT」给出（`segmentVertexY`，见 pathHeight.ts）
+ * —— 与渲染同源，这是"亮起来的一定点得中"的前提。
  */
 function markerScore(
   ray: THREE.Ray,
@@ -299,12 +295,17 @@ export function hitPathPointScreen(
   let best: ScreenPointHit | null = null;
   for (const segment of state.segments) {
     if (segment.object !== objectId) continue;
-    for (const point of segment.points ?? []) {
+    const points = segment.points ?? [];
+    for (let i = 0; i < points.length; i += 1) {
+      const point = points[i];
       const score = markerScore(
         ray,
         new THREE.Vector3(
           point.x,
-          pathGroundAt(state, objectId, point.x, point.z) + POINT_MARKER_LIFT,
+          // 球心高度 = **行走剖面**在该顶点处的高度，与渲染的圆盘同源（`segmentVertexY`）：
+          // 折线顶点序是 [段首, 各路径点, 段尾]，所以第 i 个路径点取顶点 `i + 1`。
+          // 用 `pathGroundAt` 会让标记停在 baseY 那一层 —— 上楼梯时圆盘落在梯面**下面**。
+          segmentVertexY(state, segment, i + 1) + POINT_MARKER_LIFT,
           point.z,
         ),
         radiusPx,
@@ -327,16 +328,18 @@ export function hitEndpointScreen(
   let best: ScreenEndpointHit | null = null;
   for (const segment of state.segments) {
     if (segment.object !== objectId) continue;
-    const candidates: Array<{ which: "start" | "end"; x: number; z: number }> = [
-      { which: "start", x: segment.startX, z: segment.startZ },
-      { which: "end", x: segment.endX, z: segment.endZ },
+    // 球心高度同样取**行走剖面**（`segmentVertexY`：0 = 段首、-1 = 段尾），
+    // 与 `EndpointMarker` 的渲染同源 —— 否则楼梯上"看得见的球点不中"。
+    const candidates: Array<{ which: "start" | "end"; x: number; z: number; y: number }> = [
+      { which: "start", x: segment.startX, z: segment.startZ, y: segmentVertexY(state, segment, 0) },
+      { which: "end", x: segment.endX, z: segment.endZ, y: segmentVertexY(state, segment, -1) },
     ];
     for (const candidate of candidates) {
       const score = markerScore(
         ray,
         new THREE.Vector3(
           candidate.x,
-          pathGroundAt(state, objectId, candidate.x, candidate.z) + ENDPOINT_MARKER_LIFT,
+          candidate.y + ENDPOINT_MARKER_LIFT,
           candidate.z,
         ),
         radiusPx,
@@ -372,19 +375,7 @@ export function hitPath(
   return best;
 }
 
-/**
- * 路径折线。`groundAt` 给了就贴地走（terrain 模式），否则恒在地面高度（planar）。
- * 采样点与运动求解共用同一份路径，只是 y 由几何派生 —— 与总纲决策 4 一致：
- * **路径决定 x/z，几何决定 y。**
- */
-export function pathPolyline(
-  segment: MoveSegment,
-  groundAt?: (x: number, z: number) => number,
-  lift = POINT_MARKER_LIFT,
-): Array<[number, number, number]> {
-  return samplePath(segment).map((point) => [
-    point.x,
-    (groundAt ? groundAt(point.x, point.z) : 0) + lift,
-    point.z,
-  ] as [number, number, number]);
-}
+// 曾经这里还有一个 `pathPolyline(segment, groundAt)`：逐采样点调 `groundAt`（画布传的是
+// `pathGroundAt`）取 y。它是**每点独立 + 以 baseY 封顶**的老规则 —— 演员一上楼梯就够不着
+// 梯面，线会一头扎回地面。现在"路线有多高"只有 `pathHeight.ts` 的 `routePolyline`
+// 一个出处（沿路线从段首累进），故删除，免得再被误用。
