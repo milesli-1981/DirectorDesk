@@ -1284,8 +1284,96 @@ canvas {
 }
 
 .row-dragging {
-  opacity: 0.45;
+  opacity: 0.45;}
+
+/* ------------------------------------------ 时间层轨道（Timeline 里的流速曲线） */
+
+/* 行高比普通轨道高一点：流速曲线要看得见拐点。 */
+.stratum-lane {
+  height: 34px;
+  background: linear-gradient(180deg, rgba(138, 209, 255, 0.05), transparent 70%);
 }
+.stratum-lane .label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.stratum-lane .asset-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #cfe4f2;
+}
+.stratum-lane .asset-cat {
+  flex: 0 0 auto;
+  color: #8ad1ff;
+  font-variant-numeric: tabular-nums;
+}
+.stratum-lane .asset-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-shadow: 0 0 6px currentColor;
+}
+.stratum-lane .lane-body {
+  position: relative;
+  overflow: hidden;
+}
+/** 流速折线：SVG 绝对定位铺满 lane，preserveAspectRatio=none 让 x 方向拉伸对齐刻度。 */
+.rate-curve {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.rate-ref {
+  stroke: #3a4552;
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.rate-line {
+  stroke: #8ad1ff;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 3px rgba(138, 209, 255, 0.6));
+}
+/** 斜坡区间：半透明色带，宽度即斜坡时长（导演时间），可直接拖动。 */
+.ramp-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid;
+  border-right: 1px solid;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  cursor: ew-resize;
+}
+.ramp-band:hover {
+  background: color-mix(in srgb, currentColor 26%, transparent);
+}
+/** 活动指针：跟随播放头，纵向位置 = 此刻流速。 */
+.rate-now {
+  position: absolute;
+  width: 0;
+  border-left: 1px dashed rgba(255, 255, 255, 0.5);
+  height: 100%;
+  pointer-events: none;
+}
+.rate-now span {
+  position: absolute;
+  top: -1px;
+  left: 3px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: rgba(12, 17, 23, 0.82);
+  color: #e8f4ff;
+  font-size: 9px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
 
 .lane {
   position: relative;
@@ -2773,8 +2861,125 @@ pre {
   margin-bottom: 7px;
 }
 
+/** ------------------------------------------- 时间处理 Time Treatment（镜头语言） */
 .sub-group .hint {
   margin-top: 7px;
+}
+
+/* ------------------------------------------- 时间层 Strata（子弹时间 A 方案） */
+
+/** 滑杆 + 数值读数同一行（时间倍率 / 层流速共用）。 */
+.inline-slider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.inline-slider input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: #8ad1ff;
+}
+.inline-slider .mono {
+  flex: 0 0 auto;
+  min-width: 46px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ap-text-1);
+}
+
+/** 单条时间层：左侧色条由 inline style 的 borderColor 给（= 层颜色）。 */
+.stratum-card {
+  margin: 8px 0 4px;
+  padding: 9px 10px 10px;
+  border: 1px solid var(--ap-line);
+  border-left-width: 3px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ap-panel-2) 70%, transparent);
+}
+.stratum-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 7px;
+}
+.stratum-head input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+.stratum-head .mono {
+  color: var(--ap-text-2);
+  font-variant-numeric: tabular-nums;
+}
+.stratum-head button {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  line-height: 1;
+  border-radius: 5px;
+}
+
+.ramp-list {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--ap-line);
+}
+.ramp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--ap-text-2);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.ramp-head button {
+  padding: 3px 8px;
+  font-size: 10px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.ramp-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  margin-top: 5px;
+}
+.ramp-row label {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  color: var(--ap-text-2);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+.ramp-row input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 5px;
+  font-variant-numeric: tabular-nums;
+}
+.ramp-row button {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  line-height: 1;
+  border-radius: 5px;
+}
+
+/** 时间层归属行里的层内/导演时长读数。 */
+.sub-group .hint code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ap-text-1) 12%, transparent);
+  font-size: 0.94em;
 }
 
 /* --------------------------------- 资产尺寸 W / D / H：三个滑杆 */
@@ -3322,6 +3527,32 @@ header .actions button {
   color: var(--ap-text-3, #8b98a5);
   font-size: 10px;
   letter-spacing: 0.05em;
+}
+
+/* 标题是开关（默认折叠）：把 `<button>` 还原成文字外观，只留"可点"的提示。 */
+.actor-readout-title {
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+  text-align: left;
+}
+
+.actor-readout-title:hover {
+  color: var(--ap-text-1, #e6ebf1);
+}
+
+.actor-readout-caret {
+  display: inline-block;
+  width: 0.9em;
+  opacity: 0.75;
+}
+
+/* 折叠后只剩标题一行 —— 收窄一些，别继续占着画面。 */
+.actor-readout.is-collapsed {
+  max-width: none;
+  padding-bottom: 4px;
 }
 
 /* 决策行：三条候选高度 + 进度（`y` 必等于其一）—— 缩进 + 更暗，读起来是上一行的注脚。 */
@@ -4181,3 +4412,45 @@ header .actions button {
   background: var(--ap-sel);
   color: #fff;
 }
+
+.director-studio {
+  position: fixed;
+  width: min(660px, 94vw);
+  max-height: 87vh;
+  overflow: auto;
+  color: var(--ap-text);
+  background: #1c2026;
+  border: 1px solid #454d59;
+  border-radius: 14px;
+  padding: 20px;
+  box-shadow: var(--ap-shadow);
+  font: 13px var(--ap-font);
+}
+.director-studio::backdrop { background: #05090ca8; }
+.director-studio.studio-playing { inset: auto 16px 16px auto; margin: 0; width: auto; padding: 8px 14px; }
+.director-studio.studio-playing::backdrop { background: transparent; }
+.director-studio fieldset { padding: 0; border: 0; min-width: 0; }
+.studio-heading, .studio-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.studio-heading { justify-content: space-between; margin-bottom: 14px; }
+.studio-heading h2 { margin: 0; font-size: 19px; }
+.director-studio nav { padding-bottom: 12px; border-bottom: 1px solid var(--ap-sep); }
+.director-studio button { font-size: 12px; padding: 6px 10px; }
+.director-studio button[aria-pressed="true"] { border-color: #74aeeb; background: #21354c; }
+button.studio-primary { background: #23496e; border-color: #4879aa; color: #ecf5ff; }
+.director-studio button:disabled { opacity: .42; cursor: default; }
+.director-studio label { display: grid; gap: 6px; margin: 10px 0; }
+.director-studio textarea, .director-studio input, .director-studio select {
+  padding: 7px 8px; color: var(--ap-text); background: #13171c; border: 1px solid #444c55; border-radius: 5px;
+}
+.director-studio textarea { width: 100%; resize: vertical; line-height: 1.6; min-height: 54px; }
+.director-studio textarea[spellcheck="false"] { font-family: var(--ap-mono); }
+.director-studio details, .draft-editor { margin: 12px 0; }
+.director-studio summary { cursor: pointer; padding: 5px 0; }
+.director-studio pre { white-space: pre-wrap; line-height: 1.6; }
+.director-studio output:not(:empty) { display: block; margin-top: 12px; }
+.shot-cards { display: grid; gap: 6px; margin: 12px 0; max-height: 35vh; overflow-y: auto; }
+.shot-cards button { display: grid; grid-template-columns: 1fr auto; text-align: left; gap: 4px; }
+.shot-cards small { grid-column: 1 / -1; color: #b4bfcb; }
+
+.director-studio form label { flex: 1 1 220px; }
+.director-studio img, .director-studio video { display: block; max-width: 100%; max-height: 38vh; margin: 8px auto; }

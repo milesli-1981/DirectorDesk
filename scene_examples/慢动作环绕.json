@@ -1,0 +1,158 @@
+{
+  "manifest": {
+    "name": "最小示例",
+    "order": [
+      {
+        "id": "SCN_SLOW_ORBIT",
+        "name": "慢动作环绕"
+      }
+    ],
+    "activeSceneId": "SCN_SLOW_ORBIT"
+  },
+  "scenes": {
+    "SCN_SLOW_ORBIT": {
+      "revision": 1,
+      "duration": 10.000000000001075,
+      "aspectRatio": "16:9",
+      "timeScale": 1,
+      "strata": [
+        {
+          "id": "BULLET_TIME",
+          "name": "慢动作环绕",
+          "scale": 1,
+          "ramps": [
+            {
+              "id": "BULLET_TIME_IN",
+              "timeStart": 2,
+              "timeEnd": 2.12,
+              "fromScale": 1,
+              "toScale": 0.08,
+              "ease": [
+                0.42,
+                0,
+                1,
+                1
+              ]
+            },
+            {
+              "id": "BULLET_TIME_OUT",
+              "timeStart": 8.5,
+              "timeEnd": 8.95,
+              "fromScale": 0.08,
+              "toScale": 1,
+              "ease": [
+                0,
+                0,
+                0.58,
+                1
+              ]
+            }
+          ],
+          "color": "#8ad1ff"
+        }
+      ],
+      "objects": [
+        {
+          "id": "RUNNER",
+          "type": "actor",
+          "category": "human",
+          "role": "agent",
+          "x": -6.29483988401046,
+          "z": 0,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.6,
+            "d": 0.6,
+            "h": 1.8
+          },
+          "color": "#67a7ff",
+          "name": "跑的人",
+          "stratumId": "BULLET_TIME"
+        }
+      ],
+      "segments": [
+        {
+          "id": "SEG_RUN",
+          "object": "RUNNER",
+          "type": "MOVE",
+          "startX": -6.29483988401046,
+          "startZ": 0,
+          "endX": 6.29483988401046,
+          "endZ": 0,
+          "points": [],
+          "timeStart": 0,
+          "timeEnd": 3.934274927506537,
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "handoffs": [],
+      "constraints": [],
+      "cameras": [
+        {
+          "id": "CAM_MAIN",
+          "name": "CAM 主镜",
+          "color": "#c792ea",
+          "targetId": "RUNNER",
+          "framing": "medium",
+          "view": "chest",
+          "side": "side",
+          "lensMm": 50,
+          "motion": "FOLLOW"
+        }
+      ],
+      "cameraMoves": [
+        {
+          "id": "MOV_FOLLOW",
+          "camera": "CAM_MAIN",
+          "type": "FOLLOW",
+          "targetId": "RUNNER",
+          "timeStart": 0,
+          "timeEnd": 2,
+          "orbitDeg": 0,
+          "dollyScale": 1,
+          "craneHeight": 0,
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "id": "MOV_ORBIT",
+          "camera": "CAM_MAIN",
+          "type": "ORBIT",
+          "targetId": "RUNNER",
+          "timeStart": 2,
+          "timeEnd": 10,
+          "orbitDeg": 180,
+          "dollyScale": 1,
+          "craneHeight": 0,
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "cameraJunctions": [],
+      "actions": [
+        {
+          "id": "ACT_RUN",
+          "object": "RUNNER",
+          "timeStart": 0,
+          "timeEnd": 3.934274927506537,
+          "kind": "run"
+        }
+      ],
+      "groups": [],
+      "worldMode": "terrain"
+    }
+  }
+}

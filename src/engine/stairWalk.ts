@@ -1,6 +1,8 @@
-import { DirectorObject, DirectorState } from "../domain/schema";
+import { DirectorObject, DirectorState, MoveSegment, Vec2 } from "../domain/schema";
 import { objectBottom, restingHeightAt } from "./ground";
 import { locomotionOf } from "./locomotion";
+import { segmentRoutePoints } from "./path";
+import { routeObstaclesFor } from "./solver";
 import { stairPathOf, stairSlopeDeg } from "./stair";
 
 /**
@@ -38,6 +40,34 @@ const LEAD_MIN = 1;
 const LEAD_MAX = 6;
 
 export type StairWalkDirection = "up" | "down";
+
+/**
+ * 把**上一段的终点**接在新路线前面，返回接好的路线。
+ *
+ * ## 为什么需要
+ *
+ * 一条楼梯步行路线完全由**它自己那条楼梯**生成：起点是它的接近段（坡脚外那一段）。
+ * 可"上楼 → 在平台上走过去 → 再上楼"里，**到达点与下一条楼梯的坡脚不是同一个地方** ——
+ * 两段各自锚在自己的楼梯上，于是段与段之间差着一截，播到接缝处人**瞬移**。
+ *
+ * 时间轴的「＋」本来就答应过"接在上一段终点"（`addSegment` 的锚定语义），这里把**位置**
+ * 那一半补齐：路线首点换成上一段**实际走到的**终点（含绕障折线，不是作者写的 `endX/Z`），
+ * 与坡脚之间那段直线就是"在平台上走过去"。
+ *
+ * 已经重合（≤ 5cm）就不动它 —— 逐像素不变。
+ */
+export function connectToPreviousEnd(
+  state: DirectorState,
+  prev: MoveSegment | null,
+  points: Vec2[],
+): Vec2[] {
+  if (!prev || points.length === 0) return points;
+  const route = segmentRoutePoints(prev, routeObstaclesFor(state, prev));
+  const tail = route[route.length - 1];
+  if (!tail) return points;
+  if (Math.hypot(tail.x - points[0].x, tail.z - points[0].z) <= 0.05) return points;
+  return [{ x: tail.x, z: tail.z }, ...points];
+}
 
 export interface StairWalkPlan {
   /** 演员的完整路线（接近段 + 楼梯路径；向下走时路径倒序）。 */

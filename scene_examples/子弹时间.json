@@ -1,0 +1,356 @@
+{
+  "manifest": {
+    "name": "子弹时间 Demo",
+    "order": [
+      {
+        "id": "SCN_BULLET",
+        "name": "子弹时间 · 世界冻结"
+      }
+    ],
+    "activeSceneId": "SCN_BULLET"
+  },
+  "scenes": {
+    "SCN_BULLET": {
+      "revision": 1,
+      "duration": 9,
+      "aspectRatio": "2.39:1",
+      "timeScale": 1,
+      "strata": [
+        {
+          "id": "BULLET_TIME",
+          "name": "子弹时间（世界冻结 · 相机自由）",
+          "scale": 1,
+          "ramps": [
+            {
+              "id": "BULLET_TIME_IN",
+              "timeStart": 0.15,
+              "timeEnd": 0.27,
+              "fromScale": 1,
+              "toScale": 0.05,
+              "ease": [
+                0.42,
+                0,
+                1,
+                1
+              ]
+            },
+            {
+              "id": "BULLET_TIME_OUT",
+              "timeStart": 8.15,
+              "timeEnd": 8.6,
+              "fromScale": 0.05,
+              "toScale": 1,
+              "ease": [
+                0,
+                0,
+                0.58,
+                1
+              ]
+            }
+          ],
+          "color": "#8ad1ff"
+        }
+      ],
+      "objects": [
+        {
+          "id": "M17",
+          "type": "actor",
+          "category": "human",
+          "role": "agent",
+          "x": -4.2,
+          "z": 0,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.6,
+            "d": 0.6,
+            "h": 1.8
+          },
+          "color": "#67a7ff",
+          "name": "走过的人",
+          "stratumId": "BULLET_TIME"
+        },
+        {
+          "id": "BUL_01",
+          "type": "actor",
+          "category": "projectile",
+          "role": "agent",
+          "x": 4.2,
+          "z": -0.45,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.08,
+            "d": 0.5,
+            "h": 0.08
+          },
+          "color": "#ffd166",
+          "name": "子弹 A",
+          "stratumId": "BULLET_TIME"
+        },
+        {
+          "id": "BUL_02",
+          "type": "actor",
+          "category": "projectile",
+          "role": "agent",
+          "x": 4.8,
+          "z": 0,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.08,
+            "d": 0.5,
+            "h": 0.08
+          },
+          "color": "#ffd166",
+          "name": "子弹 B",
+          "stratumId": "BULLET_TIME"
+        },
+        {
+          "id": "BUL_03",
+          "type": "actor",
+          "category": "projectile",
+          "role": "agent",
+          "x": 5.4,
+          "z": 0.45,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.08,
+            "d": 0.5,
+            "h": 0.08
+          },
+          "color": "#ffd166",
+          "name": "子弹 C",
+          "stratumId": "BULLET_TIME"
+        },
+        {
+          "id": "BLD_N",
+          "type": "landmark",
+          "category": "building",
+          "role": "set",
+          "x": 0,
+          "z": 9,
+          "rotation": 0,
+          "footprint": {
+            "w": 30,
+            "d": 4,
+            "h": 9
+          },
+          "color": "#9aa7b5",
+          "name": "北墙",
+          "stratumId": "BULLET_TIME"
+        },
+        {
+          "id": "BLD_S",
+          "type": "landmark",
+          "category": "building",
+          "role": "set",
+          "x": 0,
+          "z": -9,
+          "rotation": 0,
+          "footprint": {
+            "w": 30,
+            "d": 4,
+            "h": 9
+          },
+          "color": "#9aa7b5",
+          "name": "南墙",
+          "stratumId": "BULLET_TIME"
+        },
+        {
+          "id": "BLD_END",
+          "type": "landmark",
+          "category": "building",
+          "role": "set",
+          "x": 11,
+          "z": 0,
+          "rotation": 0,
+          "footprint": {
+            "w": 4,
+            "d": 18,
+            "h": 9
+          },
+          "color": "#9aa7b5",
+          "name": "尽头的墙",
+          "stratumId": "BULLET_TIME"
+        }
+      ],
+      "segments": [
+        {
+          "id": "SEG_M17",
+          "object": "M17",
+          "type": "MOVE",
+          "startX": -4.2,
+          "startZ": 0,
+          "endX": -2.691634833038931,
+          "endZ": 0,
+          "points": [],
+          "timeStart": 0,
+          "timeEnd": 0.4713641146753341,
+          "ease": [
+            0.42,
+            0,
+            0.58,
+            1
+          ]
+        },
+        {
+          "id": "BUL_01_SHOT",
+          "object": "BUL_01",
+          "type": "MOVE",
+          "timeStart": 0,
+          "timeEnd": 0.4713641146753341,
+          "startX": 4.2,
+          "startZ": -0.45,
+          "endX": -5.698646408182017,
+          "endZ": -0.45,
+          "points": [],
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "cruiseY": 1.2
+        },
+        {
+          "id": "BUL_02_SHOT",
+          "object": "BUL_02",
+          "type": "MOVE",
+          "timeStart": 0,
+          "timeEnd": 0.4713641146753341,
+          "startX": 4.8,
+          "startZ": 0,
+          "endX": -4.498646408182018,
+          "endZ": 0,
+          "points": [],
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "cruiseY": 1.34
+        },
+        {
+          "id": "BUL_03_SHOT",
+          "object": "BUL_03",
+          "type": "MOVE",
+          "timeStart": 0,
+          "timeEnd": 0.4713641146753341,
+          "startX": 5.4,
+          "startZ": 0.45,
+          "endX": -3.298646408182017,
+          "endZ": 0.45,
+          "points": [],
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "cruiseY": 1.08
+        }
+      ],
+      "handoffs": [],
+      "constraints": [],
+      "cameras": [
+        {
+          "id": "CAM_ORBIT",
+          "name": "CAM 环绕（主镜）",
+          "color": "#c792ea",
+          "targetId": "M17",
+          "framing": "medium",
+          "view": "chest",
+          "side": "side",
+          "lensMm": 50,
+          "motion": "ORBIT"
+        },
+        {
+          "id": "CAM_CRANE",
+          "name": "CAM 升降",
+          "color": "#c792ea",
+          "targetId": "M17",
+          "framing": "wide",
+          "view": "chest",
+          "side": "side",
+          "lensMm": 35,
+          "motion": "CRANE"
+        },
+        {
+          "id": "CAM_LOCK",
+          "name": "CAM 固定（对照）",
+          "color": "#c792ea",
+          "targetId": "M17",
+          "framing": "medium",
+          "view": "chest",
+          "side": "side",
+          "lensMm": 50,
+          "motion": "STATIC"
+        }
+      ],
+      "cameraMoves": [
+        {
+          "id": "MOV_ORBIT",
+          "camera": "CAM_ORBIT",
+          "type": "ORBIT",
+          "targetId": "M17",
+          "timeStart": 0,
+          "timeEnd": 9,
+          "orbitDeg": 270,
+          "dollyScale": 1,
+          "craneHeight": 0,
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "id": "MOV_CRANE",
+          "camera": "CAM_CRANE",
+          "type": "CRANE",
+          "targetId": "M17",
+          "timeStart": 0,
+          "timeEnd": 9,
+          "orbitDeg": 55,
+          "dollyScale": 1,
+          "craneHeight": 7.5,
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "id": "MOV_LOCK",
+          "camera": "CAM_LOCK",
+          "type": "STATIC",
+          "targetId": "M17",
+          "timeStart": 0,
+          "timeEnd": 9,
+          "orbitDeg": 0,
+          "dollyScale": 1,
+          "craneHeight": 0,
+          "ease": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "cameraJunctions": [],
+      "actions": [
+        {
+          "id": "M17_RUN",
+          "object": "M17",
+          "timeStart": 0,
+          "timeEnd": 0.4713641146753341,
+          "kind": "run"
+        }
+      ],
+      "groups": [],
+      "worldMode": "terrain"
+    }
+  }
+}

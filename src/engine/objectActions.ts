@@ -133,3 +133,25 @@ export function hasObjectActions(
 ): boolean {
   return objectActions(state, object, time).length > 0;
 }
+
+/**
+ * **轻点一个路径标记（转折点 / 起终点把手）时该打开谁的菜单** —— 标记自己没菜单的（起终点）
+ * 就开它**主人对象**的；没有主人或主人此刻没动作 → null（那就什么也不弹）。
+ *
+ * 为什么需要这条：画布上**标记优先于对象**（把手小、必须抓得住），而"首尾端点不弹菜单"
+ * 是刻意的。可一旦对象自己身上压着它**自己路线的起点把手**（走完第一段楼梯之后就是这样：
+ * 人站在路线起点上），点它就只命中把手 ⇒ **什么菜单都不出**，走上去 / 走下来再也够不着
+ * ——"第二段楼梯没法安排"正是这么来的。轻点（未拖动）时退回主人对象的菜单即可，
+ * 想拖把手依旧拖得动（`moved` 时不弹菜单）。
+ */
+export function markerOwnerRing(
+  state: DirectorState,
+  segmentId: string,
+  time: number,
+): string | null {
+  const seg = state.segments.find((s) => s.id === segmentId);
+  if (!seg) return null;
+  const owner = state.objects.find((o) => o.id === seg.object);
+  if (!owner) return null;
+  return hasObjectActions(state, owner, time) ? owner.id : null;
+}

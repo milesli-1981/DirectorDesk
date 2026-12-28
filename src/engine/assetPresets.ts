@@ -20,6 +20,12 @@ export const ASSET_PRESETS: Record<AssetCategory, AssetPreset> = {
   // 想搭更高的平台就把 H 调大（Inspector 的 Block 尺寸），或用多级台阶叠上去。
   structure: { category: "structure", role: "set", footprint: { w: 1.2, d: 0.6, h: 0.3 }, color: "#8b9bb0", label: "台阶" },
   prop: { category: "prop", role: "set", footprint: { w: 0.8, d: 0.8, h: 0.8 }, color: "#c0c8d0", label: "Prop" },
+  // 抛射物：体块是**弹体 + 曳光尾迹**的占位，渲染见 WorldView 的 ProjectileRig。
+  // role=agent —— 它有 segment、能算朝向、能当相机目标，是这个类别存在的意义。
+  // 注意它默认**不属于任何时间层**：`addAsset("projectile")` 会自动挂进 slow 层
+  // （见 engine/bulletTime.ts 的 ensureProjectileStratum），所以 Inspector 里
+  // 放下即处于子弹时间，不需要手动指定。
+  projectile: { category: "projectile", role: "agent", footprint: { w: 0.08, d: 0.5, h: 0.08 }, color: "#ffd166", label: "子弹" },
 };
 
 export const ASSET_ORDER: AssetCategory[] = [
@@ -31,4 +37,5 @@ export const ASSET_ORDER: AssetCategory[] = [
   "furniture",
   "nature",
   "prop",
+  "projectile",
 ];

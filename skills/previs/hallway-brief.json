@@ -1,0 +1,28 @@
+{
+  "stage": { "id": "SCN_HALLWAY_PASS", "name": "走廊错身" },
+  "duration": 6,
+  "actors": [
+    { "id": "阿宁", "color": "#46a6ed", "x": -0.55, "z": 2.4, "path": [[-0.55, 2.4], [-0.55, -0.9]], "end": 2.8 },
+    { "id": "小周", "color": "#ef9d50", "x": 0.55, "z": -2.4, "path": [[0.55, -2.4], [0.55, 2.4]], "end": 4.6 },
+    { "id": "左墙", "type": "prop", "category": "building", "role": "set", "x": -2.5, "footprint": { "w": 0.2, "d": 10, "h": 2.6 }, "locked": true, "color": "#758397" },
+    { "id": "右墙", "type": "prop", "category": "building", "role": "set", "x": 2.5, "footprint": { "w": 0.2, "d": 10, "h": 2.6 }, "locked": true, "color": "#758397" }
+  ],
+  "constraints": [
+    { "id": "TURN_BACK", "subject": "阿宁", "target": "小周", "start": 3.2, "end": 6 }
+  ],
+  "actions": [
+    { "object": "阿宁", "kind": "walk", "end": 2.8 },
+    { "object": "小周", "kind": "walk", "end": 4.6 }
+  ],
+  "cameras": [
+    {
+      "id": "CAM_FOLLOW", "name": "跟拍", "target": "阿宁", "lens": 35,
+      "moves": [{ "type": "FOLLOW", "end": 3.2 }]
+    },
+    {
+      "id": "CAM_REVERSE", "name": "过肩反打", "target": "阿宁", "targetType": "OTS",
+      "shoulderId": "小周", "otsSide": "R", "lens": 50, "motion": "STATIC",
+      "moves": [{ "type": "STATIC", "start": 3.2, "end": 6 }]
+    }
+  ]
+}

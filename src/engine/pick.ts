@@ -12,7 +12,8 @@ import { nearestOnPath, samplePath } from "./path";
 import { objectPosition } from "./solver";
 import { STAIR_HANDLE_LIFT, stairHandleY } from "./stair";
 import { solveCamera } from "./cameraSolver";
-import { ENDPOINT_MARKER_LIFT, POINT_MARKER_LIFT, objectBottom, standingHeightFor } from "./ground";
+import { ENDPOINT_MARKER_LIFT, POINT_MARKER_LIFT, objectBottom } from "./ground";
+import { bodyHeightAt } from "./stance";
 import { segmentVertexY } from "./pathHeight";
 import { rayObjectBox } from "./raycast";
 
@@ -86,6 +87,15 @@ function raySegmentClosest(
 }
 
 /**
+ * 「可运动对象优先于环境」的容差（米）。
+ *
+ * 演员站在楼梯上 / 贴着楼墙时，他的盒子整个落在那个 set 资产的盒子里，只按 t 比永远
+ * 先命中环境（点人物只选中楼梯）。所以同一深度档里给可运动对象一点优先；但隔着墙的
+ * 演员（明明在好几米之后）不该抢走那面墙的点击 —— 3 m ≈ 一个人连楼梯的贴身距离。
+ */
+const MOVABLE_PRIORITY_MARGIN = 3;
+
+/**
  * 光标射线命中的对象。
  *
  * 两级判定，取**沿射线最近**的那个：
@@ -108,6 +118,8 @@ export function hitObjectRay(
   radius: number,
 ): ObjectHit | null {
   let best: ObjectHit | null = null;
+  /** 最近的可运动对象（见循环末尾"可运动对象优先于环境"）。 */
+  let bestMovable: ObjectHit | null = null;
   for (const object of state.objects) {
     if (object.hidden) continue;
     const position = objectPosition(state, object.id, time);
@@ -115,7 +127,9 @@ export function hitObjectRay(
     const isSet = object.role === "set";
     const px = isSet ? object.x : position.x;
     const pz = isSet ? object.z : position.z;
-    const bottomY = isSet ? objectBottom(object) : standingHeightFor(state, object, px, pz);
+    // **盒子必须和看得见的人同高**（`bodyHeightAt` = 渲染那一个出处）：楼梯上两者分家时
+    // 就是"点不中人物 / 弹不出环形菜单"（见 `stance.bodyHeightAt`）。
+    const bottomY = isSet ? objectBottom(object) : bodyHeightAt(state, object, px, pz, time);
     const topY = bottomY + object.footprint.h;
 
     let t: number | null = rayObjectBox(ray, object, bottomY, topY, radius);
@@ -134,6 +148,18 @@ export function hitObjectRay(
     if (t !== null && (!best || t < best.distance)) {
       best = { object, distance: t };
     }
+    // **可运动对象优先于环境**：演员站在楼梯上（或贴着楼墙）时，他的盒子**整个落在
+    // 那个 set 资产的盒子里** —— 只按 t 比，射线永远先命中楼梯 ⇒ 点人物只会选中楼梯，
+    // 环形菜单自然出不来、后续操作全断（作者报的正是这个）。环境是背景，人是主角：
+    // 只要这一枪命中了可运动对象就给它，想选那栋楼/那条楼梯去点它没被人挡住的地方。
+    if (t !== null && object.role !== "set" && (!bestMovable || t < bestMovable.distance)) {
+      bestMovable = { object, distance: t };
+    }
+  }
+  // 但只在**同一深度档**里优先：可运动对象比环境明显靠后（隔着墙 / 隔着楼）时仍尊重环境，
+  // 否则"墙后站着人"就会永远选不中那面墙。
+  if (bestMovable && (!best || bestMovable.distance <= best.distance + MOVABLE_PRIORITY_MARGIN)) {
+    return bestMovable;
   }
   return best;
 }

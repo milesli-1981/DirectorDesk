@@ -1,3 +1,4 @@
+import { BuildingControls } from "./StreetBuilder";
 import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useDirectorStore } from "../state/directorStore";
 import {
@@ -257,6 +258,7 @@ export function ObjectList({
       </div>
 
       <div className="list-scroll">
+      <BuildingControls />
       <div className="sub-group">
       <div className="sub-title">OBJECTS</div>
       <div id="objectList">

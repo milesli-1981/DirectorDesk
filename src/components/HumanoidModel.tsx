@@ -14,6 +14,7 @@ import {
 import { findClip, NOMINAL_SPEED, type ModelConfig } from "../engine/modelConfig";
 import { RUN_SPEED } from "../engine/locomotion";
 import { torsoCompensation } from "../engine/stance";
+import { objectLocalTime, stratumRateAt } from "../engine/timeMap";
 import { JointName, Pose } from "../domain/schema";
 
 /** 动作切换的交叉淡入时长（秒）。 */
@@ -156,6 +157,21 @@ export function HumanoidGLB({
     const speed = speedRef.current;
     const { state, currentTime } = useDirectorStore.getState();
     const sample = actionPoseAt(state, objectId, currentTime);
+    // 姿态类片段（手势 / 蹲 / 坐）的窗口判定也要用**层内时间**。
+    // 直接拿 `currentTime` 比的话，慢层里这些片段会整条失效 —— 与 `actionPoseAt`
+    // 里那处是同一个 bug 的两个出口（实测：进入慢动作后手势消失）。
+    const objLocal = objectLocalTime(
+      state,
+      state.objects.find((o) => o.id === objectId),
+      currentTime,
+    );
+    // 层内速度 = 世界速度 ÷ 该层的流速。慢动作里它仍是 3.2 m/s（跑），
+    // 只是世界位移被压慢 —— 姿态判据要用它，不能用世界速度。
+    const rate = stratumRateAt(
+      state.strata?.find((s) => s.id === state.objects.find((o) => o.id === objectId)?.stratumId),
+      currentTime,
+    );
+    const localSpeed = speed / Math.max(rate, 1e-3);
 
     /** kind → 本模型上**真实存在**的动画片段名。找不到 ⇒ undefined ⇒ 走关节角兜底。 */
     const clipForKind = (kind: string) => {
@@ -181,7 +197,8 @@ export function HumanoidGLB({
     // 静态基线即 Inspector「Pose（静态基线姿势）」写入的 object.pose：方块简模 HumanoidRig
     // 一直有叠加，但 GLB 这边此前完全没读它 → 角色上 Pose 按钮无效。
     // 只对站定的角色生效：起步后随速度衰减到 0，让位给步态（见 staticPoseWeight）。
-    const sw = staticPoseWeight(speed);
+    // 用层内速度：慢动作里人在跑，不该被判成"站定"而把静态基线姿势叠回来。
+    const sw = staticPoseWeight(localSpeed);
     if (sw > 0.001) {
       const baseline = state.objects.find((o) => o.id === objectId)?.pose?.joints;
       if (baseline) {
@@ -200,7 +217,7 @@ export function HumanoidGLB({
     let override: string | null = null;
     for (const clip of state.actions ?? []) {
       if (clip.object !== objectId) continue;
-      if (currentTime < clip.timeStart || currentTime > clip.timeEnd) continue;
+      if (objLocal < clip.timeStart || objLocal > clip.timeEnd) continue;
       if (clip.kind === "walk" || clip.kind === "run") continue;
       const mapped = clipForKind(clip.kind);
       if (mapped) {
@@ -236,18 +253,29 @@ export function HumanoidGLB({
     }
 
     // 步态权重：显式 walk / run 优先，否则按速度自动判定（低速走、高速跑）。
-    const isRun = sample.gait === "run" || (sample.gait === "auto" && speed >= RUN_SPEED);
+    //
+    // **用层内速度**（`localSpeed`）而不是世界速度来判姿态。
+    //
+    // 「他在跑吗」是关于**运动状态**的问题，而运动状态活在层内时间里：慢动作里人的
+    // 层内速度仍是 3.2 m/s（跑），只是世界位移变成 0.15x。拿世界速度去判会得到
+    // "0.48 m/s ⇒ 走路/静止"，于是慢动作里人物的**姿态被降级**成 walk 或 idle ——
+    // 那不是子弹时间，那是改变了运动状态。
+    const isRun = sample.gait === "run" || (sample.gait === "auto" && localSpeed >= RUN_SPEED);
     let wIdle = 0;
     let wWalk = 0;
     let wRun = 0;
-    if (speed < 0.15) {
+    if (localSpeed < 0.15) {
       wIdle = 1;
     } else if (isRun) {
-      const t = Math.min(1, (speed - RUN_SPEED) / 1.2 + 1);
+      // 跑步权重随层内速度从 0 升到 1。**下界要夹到 0** —— 原来的写法
+      // `Math.min(1, (speed - RUN_SPEED)/1.2 + 1)` 没有下界，慢动作下
+      // `speed=0.48` 会算出 `t = -0.6` ⇒ `wRun` 为负、`wWalk = 1.6`，
+      // 权重既不是 0 也不是 1，交叉淡入的结果是"跑姿被走姿压掉一部分"。
+      const t = Math.max(0, Math.min(1, (localSpeed - RUN_SPEED) / 1.2 + 1));
       wRun = t;
       wWalk = 1 - t;
     } else {
-      const t = Math.min(1, (speed - 0.15) / (RUN_SPEED - 0.15));
+      const t = Math.min(1, (localSpeed - 0.15) / (RUN_SPEED - 0.15));
       wIdle = 1 - t;
       wWalk = t;
     }
@@ -258,6 +286,15 @@ export function HumanoidGLB({
       if (!action) return;
       action.setEffectiveWeight(override ? 0 : weight);
       // 按实际速度缩放播放速率，减少脚底打滑。
+      //
+      // 这里用**世界速度** `speed`，而上面的步态权重用**层内速度** `localSpeed` ——
+      // 两者刻意不同，别顺手"统一"：
+      //
+      // - 权重回答「他在跑吗」：那是关于**运动状态**的问题。运动状态活在层内时间里，
+      //   慢动作里层内仍是 3.2 m/s，所以该保持 run 姿态。
+      // - 播放速率回答「腿在画面里摆多快」：GLB 动画由 three.js 内部时钟驱动，而身体
+      //   位置来自层内时间。要脚不打滑，腿的摆动频率必须与**世界位移**同速 ——
+      //   用层内速度会让腿以 1x 摆动而身体以 0.15x 移动，反而滑得更厉害。
       if (nominal && !override) {
         action.setEffectiveTimeScale(THREE.MathUtils.clamp(speed / nominal, 0.6, 1.8));
       }

@@ -15,6 +15,7 @@ import {
   HandoffMode,
   Pose,
   SpeedKey,
+  TimeStratum,
   ActionKind,
   FRAMING_LABELS,
   LENS_OPTIONS,
@@ -30,6 +31,13 @@ import {
   DirectorObject,
 } from "../domain/schema";
 import { ANIMAL_MODELS, ANIMAL_SPECIES } from "../engine/animalModels";
+import { BULLET_TIME_PRESETS } from "../engine/bulletTime";
+import {
+  findStratum,
+  globalRate,
+  stratumDirectorTime,
+  stratumHasScale,
+} from "../engine/timeMap";
 import { EaseEditor } from "./EaseEditor";
 import { JumpEnvelope } from "./JumpEnvelope";
 import { PoseCustomizeModal } from "./PoseCustomizeModal";
@@ -333,6 +341,254 @@ function SubGroup({
   );
 }
 
+/**
+ * 对象的时间层归属（A 方案：工具内一等公民）。
+ *
+ * 语义只有一句话，但很容易被误读，所以把换算直接写在 hint 里：
+ * **这个对象的 MOVE 段落写在哪条时间轴上**。不分层 = 导演时间（1x）；
+ * 挂到 0.05x 的层上 = 一段 0.4s 的弹道会在片子里占 8 秒。
+ */
+/**
+ * `strata` 缺失时的兜底空数组。
+ *
+ * 必须是**模块级常量**而不是 `s.state.strata ?? []`：后者每次都新建数组，
+ * zustand 的 `getSnapshot` 无法缓存 ⇒ React 19 报 "The result of getSnapshot should be cached"
+ * 并陷入无限重渲染（实测 `Maximum update depth exceeded`，切场景时必崩）。
+ * 与 `ObjectList` 里的 `EMPTY_GROUPS` / `EMPTY_ACTIONS` 同一个套路。
+ */
+const EMPTY_STRATA: TimeStratum[] = [];
+
+function TimeStratumField({ object }: { object: DirectorObject }) {
+  const strata = useDirectorStore((s) => s.state.strata) ?? EMPTY_STRATA;
+  const setObjectStratum = useDirectorStore((s) => s.setObjectStratum);
+  const current = object.stratumId;
+  const stratum = strata.find((s) => s.id === current);
+  // 预设的匹配按**斜坡端点流速**判定，而不是层基准：子弹层的基准是 1x（常态），
+  // 真正的 0.05x 藏在 `toScale` 里。按基准匹配会把每个子弹时间都识别成"没有对应预设"。
+  const preset = BULLET_TIME_PRESETS.find((p) => stratum && stratumHasScale(stratum, p.scale));
+
+  return (
+    <Field label="时间层 Time">
+      <select
+        value={current ?? ""}
+        disabled={object.locked}
+        onChange={(event) => setObjectStratum(object.id, event.target.value || undefined)}
+      >
+        <option value="">实时（导演时间 1x）</option>
+        {strata.map((s) => (
+          <option key={s.id} value={s.id}>
+            {s.name ?? s.id} · {formatScale(s.scale)}
+          </option>
+        ))}
+      </select>
+      {stratum ? (
+        <p className="hint">
+          本对象的段落写在<b> 层内时间轴</b>上：一段{" "}
+          <code>{segmentSpanLabel(object.id)}</code> 的弹道 ≈{" "}
+          {segmentSpanLabel(object.id, true)} 片长
+          {preset ? `（${preset.label}）` : ""}。相机与约束不分层，仍按导演时间走。
+        </p>
+      ) : (
+        <p className="hint">不分层：段落与相机共用同一条时间轴（1x）。</p>
+      )}
+    </Field>
+  );
+}
+
+/** 该对象最长的一段在两条轴上各占多少秒（给归属行做就地解释）。 */
+function segmentSpanLabel(objectId: string, director = false): string {
+  const { state } = useDirectorStore.getState();
+  const own = state.segments.filter((s) => s.object === objectId);
+  if (own.length === 0) return "—";
+  const span = Math.max(...own.map((s) => s.timeEnd - s.timeStart));
+  if (!director) return `层内 ${span.toFixed(2)}s`;
+  const obj = state.objects.find((o) => o.id === objectId);
+  const layer = findStratum(state, obj?.stratumId);
+  if (!layer) return `${span.toFixed(2)}s`;
+  return `${stratumDirectorTime(layer, span).toFixed(2)}s`;
+}
+
+const formatScale = (v: number | undefined) => `${(v ?? 1).toFixed(v !== undefined && v < 0.1 ? 3 : 2)}x`;
+
+/**
+ * 场景级时间面板：全局倍率 + 时间层列表 + B 方案的一键预设。
+ *
+ * 全局倍率（`timeScale`）与时间层（`strata`）的分工刻意做成两个控件：
+ * 前者是"整部片子放慢一半"（时间轴刻度不变），后者是"世界内部多了一只慢钟"
+ * （段落窗口在层内轴上，会被拉长）。混在一起就没法表达子弹时间了。
+ */
+function TimePanel() {
+  const state = useDirectorStore((s) => s.state);
+  const span = useDirectorStore((s) => s.bulletTimeSpan);
+  const setTimeScale = useDirectorStore((s) => s.setTimeScale);
+  const addStratum = useDirectorStore((s) => s.addStratum);
+  const updateStratum = useDirectorStore((s) => s.updateStratum);
+  const removeStratum = useDirectorStore((s) => s.removeStratum);
+  const addRamp = useDirectorStore((s) => s.addRamp);
+  const updateRamp = useDirectorStore((s) => s.updateRamp);
+  const removeRamp = useDirectorStore((s) => s.removeRamp);
+  const installBulletTime = useDirectorStore((s) => s.installBulletTime);
+
+  const strata = state.strata ?? [];
+  const global = state.timeScale ?? 1;
+
+  return (
+    <div className="field">
+      <div className="lab">Time — 时间</div>
+
+      <SubGroup
+        title="B · 子弹时间预设"
+        hint="一键装好时间层与缓入/缓出曲线。装完仍可在下面逐项手调（两者同一套数据）。"
+      >
+        <div className="mini-btns">
+          {BULLET_TIME_PRESETS.map((p) => (
+            <button key={p.id} title={p.hint} onClick={() => installBulletTime(p.id)}>
+              {p.label}
+            </button>
+          ))}
+        </div>
+        {span ? (
+          <p className="hint">
+            当前子弹时间：<code>{span.start.toFixed(2)}s → {span.end.toFixed(2)}s</code>
+            （导演时间轴上占 {(span.end - span.start).toFixed(2)}s）。把 `projectile` 资产加进场景、
+            给它一条 MOVE 段即可。
+          </p>
+        ) : null}
+      </SubGroup>
+
+      <SubGroup
+        title="全局倍率"
+        hint="不分层：所有对象与相机一起放慢，时间轴刻度不变、只是播放变慢。想做「子弹在慢、人正常」请用下面的时间层。"
+      >
+        <Field label="Time Scale">
+          <div className="inline-slider">
+            <input
+              type="range"
+              min={0.05}
+              max={2}
+              step={0.05}
+              value={global}
+              onChange={(e) => setTimeScale(Number(e.target.value))}
+            />
+            <span className="mono">{formatScale(global)}</span>
+          </div>
+        </Field>
+      </SubGroup>
+
+      <SubGroup
+        title={`时间层 Strata（${strata.length}）`}
+        hint="层的成员段落跑在自己的时间轴上。相机会留在导演时间 —— 电影里摄影机也是「现实侧」。"
+      >
+        <div className="mini-btns">
+          <button onClick={() => addStratum({ name: "慢动作层", scale: 0.25 })}>＋ 新建层</button>
+        </div>
+        {strata.length === 0 ? (
+          <p className="hint">还没有时间层。场景与扩展前完全一致（所有对象都在导演时间上）。</p>
+        ) : null}
+        {strata.map((s) => {
+          const ramps = (s.ramps ?? []).slice().sort((a, b) => a.timeStart - b.timeStart);
+          return (
+            <div key={s.id} className="stratum-card" style={{ borderColor: s.color ?? "#3a4552" }}>
+              <div className="stratum-head">
+                <input
+                  type="text"
+                  value={s.name ?? s.id}
+                  onChange={(e) => updateStratum(s.id, { name: e.target.value })}
+                />
+                <span className="mono">{formatScale(s.scale)}</span>
+                <button
+                  title={s.locked ? "已锁定" : "删除这条时间层（成员对象会退回实时）"}
+                  disabled={s.locked}
+                  onClick={() => removeStratum(s.id)}
+                >
+                  ×
+                </button>
+              </div>
+              <Field label="流速 Scale">
+                <div className="inline-slider">
+                  <input
+                    type="range"
+                    min={0.01}
+                    max={2}
+                    step={0.01}
+                    value={s.scale ?? 1}
+                    disabled={s.locked}
+                    onChange={(e) => updateStratum(s.id, { scale: Number(e.target.value) })}
+                  />
+                  <span className="mono">{formatScale(s.scale)}</span>
+                </div>
+              </Field>
+              <div className="ramp-list">
+                <div className="ramp-head">
+                  <span>斜坡（导演时间）</span>
+                  <button
+                    disabled={s.locked}
+                    onClick={() => addRamp(s.id, { timeStart: 0, timeEnd: 0.5, fromScale: s.scale ?? 1 })}
+                  >
+                    ＋ 斜坡
+                  </button>
+                </div>
+                {ramps.length === 0 ? (
+                  <p className="hint">无斜坡 = 恒定流速。要电影里那种「时间被拉丝」，加两条：缓入 + 缓出。</p>
+                ) : null}
+                {ramps.map((r) => (
+                  <div key={r.id} className="ramp-row">
+                    <label>
+                      起
+                      <input
+                        type="number"
+                        step={0.05}
+                        value={Number(r.timeStart.toFixed(3))}
+                        disabled={s.locked}
+                        onChange={(e) => updateRamp(s.id, r.id, { timeStart: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label>
+                      止
+                      <input
+                        type="number"
+                        step={0.05}
+                        value={Number(r.timeEnd.toFixed(3))}
+                        disabled={s.locked}
+                        onChange={(e) => updateRamp(s.id, r.id, { timeEnd: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label>
+                      起点流速
+                      <input
+                        type="number"
+                        step={0.05}
+                        min={0.01}
+                        value={Number((r.fromScale ?? 1).toFixed(3))}
+                        disabled={s.locked}
+                        onChange={(e) => updateRamp(s.id, r.id, { fromScale: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label>
+                      终点流速
+                      <input
+                        type="number"
+                        step={0.05}
+                        min={0.01}
+                        value={Number((r.toScale ?? s.scale ?? 1).toFixed(3))}
+                        disabled={s.locked}
+                        onChange={(e) => updateRamp(s.id, r.id, { toScale: Number(e.target.value) })}
+                      />
+                    </label>
+                    <button disabled={s.locked} onClick={() => removeRamp(s.id, r.id)}>
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </SubGroup>
+    </div>
+  );
+}
+
 export function Inspector() {
   const state = useDirectorStore((s) => s.state);
   // 队伍成员作为整体单位，不单独出现在相机 Target 下拉里（只列独立对象与队伍本身）。
@@ -544,7 +800,12 @@ export function Inspector() {
   // 只在展开时才算 —— 扫描会遍历全场景所有段，没必要在每次选中时都跑。
   const health = useMemo(() => (healthOpen ? scanReachability(state) : []), [healthOpen, state]);
 
-  // 用显示名（改名后即时联动），未命名的资产回退到 id。
+  // 时间层面板的出现条件：场景里已经有层，或当前选中的对象正挂在某层上。
+  // 默认场景两者皆假 ⇒ 面板完全不出现在界面上（不打扰既有用法）。
+  const hasStrata = (state.strata ?? []).length > 0 || globalRate(state) !== 1;
+  const selectedStratumHint = !!object?.stratumId;
+
+  // 用显示名（改名后即时联动），未命名的资产回退到 id.
   const title = camera
     ? camera.name
     : group
@@ -717,6 +978,9 @@ export function Inspector() {
                 <option value="set">set（环境 / 遮挡体）</option>
               </select>
             </Field>
+            {/* 时间层归属：段落在这个对象的**层内时间轴**上跑。
+                放进"资产"组的最前面，因为它是比 role / 尺寸更高一级的编排决定。 */}
+            <TimeStratumField object={object} />
             {object.category === "animal" ? (
               <Field label="Species 物种">
                 <select
@@ -2502,6 +2766,10 @@ export function Inspector() {
           </div>
         </div>
       ) : null}
+
+      {/* 时间层面板：场景级设定，放在所有上下文之后 —— 它与「当前选中什么」无关。
+          有时间层时才占空间（默认场景 strata 为空，一行提示都不多给）。 */}
+      {hasStrata || selectedStratumHint ? <TimePanel /> : null}
 
       <div className="field">
         <div className="hint">

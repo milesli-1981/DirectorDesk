@@ -1,7 +1,11 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "types": ["node", "vite/client"]
+    "types": ["node", "vite/client"],
+    // scripts/ 里的生成器用 `.ts` 扩展名 import 源码，这样能直接被 esbuild / node 跑
+    // （不复制逻辑、不引第二份算法）。主 tsconfig 不开这个选项 —— 应用代码走 bundler 解析。
+    "allowImportingTsExtensions": true,
+    "noEmit": true
   },
   "include": ["scripts"],
   "references": []

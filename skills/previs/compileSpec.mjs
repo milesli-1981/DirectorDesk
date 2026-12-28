@@ -35,7 +35,7 @@ function buildScene(brief) {
     id: a.id || `ACTOR_${i + 1}`,
     type: a.type || "actor",
     category: a.category || "human",
-    role: a.role || "actor",
+    role: a.role || "agent",
     x: a.x ?? 0,
     z: a.z ?? 0,
     rotation: a.rotation ?? 0,
@@ -64,6 +64,9 @@ function buildScene(brief) {
       id: `SEG_${segId}`,
       type: "MOVE",
       object: a.id || `ACTOR_${brief.actors.indexOf(a) + 1}`,
+      timeStart: a.start ?? 0,
+      timeEnd: a.end ?? brief.duration ?? 5,
+      ease: a.ease || [0.42, 0, 0.58, 1],
       startX: sx,
       startZ: sz,
       endX: ex,
@@ -83,6 +86,7 @@ function buildScene(brief) {
     side: c.side || "back_3_4",
     lensMm: c.lens ?? 35,
     motion: c.motion || "FOLLOW",
+    ...(c.targetType ? { targetType: c.targetType } : {}),
     kind: c.kind || "ground",
     ...(c.roll != null ? { roll: c.roll } : {}),
     ...(c.shoulderId ? { shoulderId: c.shoulderId } : {}),
@@ -98,7 +102,8 @@ function buildScene(brief) {
       cameraMoves.push({
         id: `MV_${mvId++}`,
         camera: camId,
-        type: m.type || "FOLLOW",
+        type: m.type === "OTS" ? "STATIC" : m.type || "FOLLOW",
+        ...(m.type === "OTS" || m.targetType ? { targetType: m.targetType || "OTS" } : {}),
         timeStart: m.start ?? 0,
         timeEnd: m.end ?? brief.duration ?? 5,
         ...(m.target || c.target ? { targetId: m.target || c.target } : {}),
@@ -135,14 +140,29 @@ function buildScene(brief) {
     cameras,
     cameraMoves,
     cameraJunctions: [],
-    actions: [],
+    actions: (brief.actions || []).map((action, i) => ({
+      id: action.id || `ACT_${i + 1}`,
+      object: action.object,
+      kind: action.kind,
+      timeStart: action.start ?? 0,
+      timeEnd: action.end ?? brief.duration ?? 5,
+    })),
   };
 }
 
 const raw = await readInput();
 const brief = JSON.parse(raw);
 const scene = buildScene(brief);
-const json = JSON.stringify(scene, null, 2);
+const stage = brief.stage;
+const output = stage ? {
+  manifest: {
+    name: stage.name,
+    order: [{ id: stage.id, name: stage.name }],
+    activeSceneId: stage.id,
+  },
+  scenes: { [stage.id]: scene },
+} : scene;
+const json = JSON.stringify(output, null, 2);
 const outPath = parseOutPath();
 if (outPath) {
   // 显式 UTF-8 无 BOM 写入文件，跨 shell 都安全。

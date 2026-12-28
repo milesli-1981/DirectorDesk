@@ -1,4 +1,7 @@
 import { useDirectorStore } from "../state/directorStore";
+import { sequenceFrame, shotList, type Shot } from "./shotList";
+import { computeFrame } from "./cameraSolver";
+import { aspectValue } from "../domain/schema";
 import { contentEndTime } from "./timeline";
 import { Muxer, ArrayBufferTarget } from "mp4-muxer";
 
@@ -49,14 +52,18 @@ function sceneEnd(state: ReturnType<typeof useDirectorStore.getState>["state"]):
   // 成片长度 = 时间轴配置的总时长（state.duration），而不是只到最后一个有内容的帧：
   // 否则会出现「配了 5s、内容只排到 3s、成片就只有 3s」——内容之后的空档同样属于成片。
   // contentEndTime 仅在 duration 异常为 0 时兜底。
-  return state.duration > 0 ? state.duration : contentEndTime(state);
+  const content = contentEndTime(state);
+  // 有时间层时取两者较大者：慢层段在导演时间上被拉长，内容末尾可能超出 duration，
+  // 照旧只按 duration 录会把慢层内容截掉半截（子弹时间尤其明显）。
+  if ((state.strata ?? []).length > 0) return Math.max(state.duration, content);
+  return state.duration > 0 ? state.duration : content;
 }
 
-function switchToPov(cameraId: string): Promise<void> {
+function switchToPov(cameraId: string, start: number): Promise<void> {
   useDirectorStore.setState({
     viewMode: "camera",
     activeCameraId: cameraId,
-    currentTime: 0,
+    currentTime: start,
     playing: false,
   });
   // 等待 r3f 切换到该机位并完成一帧渲染（编码需画布已有内容）。
@@ -66,6 +73,37 @@ function switchToPov(cameraId: string): Promise<void> {
 export interface ExportVideoOptions {
   fps?: number;
   onProgress?: (message: string) => void;
+  byShot?: boolean;
+  packageShots?: boolean;
+  sequence?: boolean;
+}
+
+export async function shotStill(cameraId: string, time: number): Promise<Blob> {
+  const { currentTime, activeCameraId, viewMode } = useDirectorStore.getState();
+  const canvas = await waitCaptureCanvas();
+  try {
+    await switchToPov(cameraId, time);
+    const surface = frameSurface(canvas);
+    surface.draw();
+    return await new Promise<Blob>((resolve, reject) => surface.output.toBlob(
+      blob => blob ? resolve(blob) : reject(new Error("无法读取镜头首帧")), "image/png",
+    ));
+  } finally {
+    useDirectorStore.setState({ currentTime, activeCameraId, viewMode });
+  }
+}
+
+interface VideoRange {
+  start: number;
+  end: number;
+  sequence?: Shot[];
+}
+
+function setFrameTime(time: number, range?: VideoRange) {
+  if (range?.sequence) {
+    const frame = sequenceFrame(range.sequence, time);
+    if (frame) useDirectorStore.setState({ activeCameraId: frame.shot.cameraId, currentTime: frame.time });
+  } else useDirectorStore.setState({ currentTime: time });
 }
 
 /* ----------------------------------------------------------------- WebM 兜底 */
@@ -87,10 +125,12 @@ export async function recordCameraPov(
   cameraId: string,
   fps = 24,
   onProgress?: (message: string) => void,
+  range?: VideoRange,
 ): Promise<Blob> {
   const canvas = await waitCaptureCanvas();
 
-  const capture = (canvas as HTMLCanvasElement & {
+  const surface = frameSurface(canvas);
+  const capture = (surface.output as HTMLCanvasElement & {
     captureStream?: (fps?: number) => MediaStream;
   }).captureStream;
   if (typeof capture !== "function") {
@@ -102,9 +142,11 @@ export async function recordCameraPov(
     throw new Error(`场景中没有相机 ${cameraId}`);
   }
 
-  await switchToPov(cameraId);
+  const start = range?.start ?? 0;
+  await switchToPov(cameraId, range?.sequence?.[0]?.start ?? start);
 
-  const stream = capture.call(canvas, fps);
+  surface.draw();
+  const stream = capture.call(surface.output, fps);
   const mime = pickMime();
   const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12_000_000 });
   const chunks: BlobPart[] = [];
@@ -118,17 +160,18 @@ export async function recordCameraPov(
   // 录制必须按「真实经过时间」推进播放头，不能交给 App 的播放循环：
   // 那个循环把每帧 delta 钳在 50ms 内（防切后台跳帧），一旦重场景掉到 20fps 以下，
   // 时间就会走得比真实时间慢——录出来变长、而且像慢动作。
-  const end = sceneEnd(useDirectorStore.getState().state);
+  const end = range?.end ?? sceneEnd(useDirectorStore.getState().state);
   recorder.start();
   const startedAt = performance.now();
   await new Promise<void>((resolve) => {
     const step = () => {
-      const elapsed = (performance.now() - startedAt) / 1000;
-      if (elapsed >= end) {
-        useDirectorStore.setState({ currentTime: end });
+      surface.draw();
+      const time = start + (performance.now() - startedAt) / 1000;
+      if (time >= end) {
+        setFrameTime(end, range);
         return resolve();
       }
-      useDirectorStore.setState({ currentTime: elapsed });
+      setFrameTime(time, range);
       requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
@@ -181,10 +224,27 @@ function fitEven(w: number, h: number, maxW: number, maxH: number): [number, num
  * 录制单台相机的 POV 视频（MP4），逐帧用 WebCodecs 编码 + mp4-muxer 封装。
  * 不触发下载；返回 `video/mp4` Blob。不支持时抛出（调用方回退 WebM）。
  */
+function frameSurface(source: HTMLCanvasElement) {
+  const aspect = aspectValue(useDirectorStore.getState().state.aspectRatio);
+  const frame = computeFrame(aspect, source.width, source.height);
+  const portrait = aspect < 1;
+  const [width, height] = fitEven(frame.width, frame.height, portrait ? 1080 : 1920, portrait ? 1920 : 1080);
+  const output = document.createElement("canvas");
+  output.width = width;
+  output.height = height;
+  const ctx = output.getContext("2d");
+  if (!ctx) throw new Error("无法创建视频输出画布");
+  return { output, draw() {
+    const rect = computeFrame(aspect, source.width, source.height);
+    ctx.drawImage(source, rect.left, rect.top, rect.width, rect.height, 0, 0, width, height);
+  } };
+}
+
 export async function recordCameraMp4(
   cameraId: string,
   fps = 24,
   onProgress?: (message: string) => void,
+  range?: VideoRange,
 ): Promise<Blob> {
   const canvas = await waitCaptureCanvas();
 
@@ -193,21 +253,13 @@ export async function recordCameraMp4(
     throw new Error(`场景中没有相机 ${cameraId}`);
   }
 
-  const end = sceneEnd(useDirectorStore.getState().state);
+  const start = range?.start ?? 0;
+  const end = range?.end ?? sceneEnd(useDirectorStore.getState().state);
 
   // 编码尺寸：WebGL 画布可能已按 dpr 放大；统一塞进 1920×1080 以兼容 level 4.0。
-  const [encW, encH] = fitEven(canvas.width, canvas.height, 1920, 1080);
+  const surface = frameSurface(canvas);
+  const { width: encW, height: encH } = surface.output;
   if (!(await supportsMp4(encW, encH, fps))) throw new Error("UNSUPPORTED");
-
-  // 若需缩放，用一张离屏 2D 画布承接；否则直接编码原画布。
-  const needsScale = encW !== canvas.width || encH !== canvas.height;
-  const off = needsScale ? document.createElement("canvas") : null;
-  let offCtx: CanvasRenderingContext2D | null = null;
-  if (off) {
-    off.width = encW;
-    off.height = encH;
-    offCtx = off.getContext("2d");
-  }
 
   const muxer = new Muxer({
     target: new ArrayBufferTarget(),
@@ -217,7 +269,7 @@ export async function recordCameraMp4(
 
   const Encoder = (globalThis as unknown as { VideoEncoder: typeof VideoEncoder }).VideoEncoder;
   const Frame = (globalThis as unknown as {
-    VideoFrame: new (source: CanvasImageSource, init: { timestamp: number }) => VideoFrame;
+    VideoFrame: new (source: CanvasImageSource, init: { timestamp: number; duration: number }) => VideoFrame;
   }).VideoFrame;
 
   let encoder: VideoEncoder;
@@ -244,16 +296,16 @@ export async function recordCameraMp4(
     throw new Error("UNSUPPORTED");
   }
 
-  await switchToPov(cameraId);
+  await switchToPov(cameraId, range?.sequence?.[0]?.start ?? start);
 
-  const totalFrames = Math.max(1, Math.ceil(end * fps));
+  const totalFrames = Math.max(1, Math.ceil((end - start) * fps));
   let frameIndex = 0;
   const tick = () => {
     try {
-      if (off && offCtx) offCtx.drawImage(canvas, 0, 0, encW, encH);
-      const src: CanvasImageSource = off ?? canvas;
+      surface.draw();
       const tsUs = Math.round((frameIndex / fps) * 1_000_000);
-      const frame = new Frame(src, { timestamp: tsUs });
+      const durationUs = Math.round(((frameIndex + 1) / fps) * 1_000_000) - tsUs;
+      const frame = new Frame(surface.output, { timestamp: tsUs, duration: durationUs });
       encoder.encode(frame, { keyFrame: frameIndex % (fps * 2) === 0 });
       frame.close();
     } catch (err) {
@@ -262,12 +314,12 @@ export async function recordCameraMp4(
     }
     frameIndex += 1;
     if (frameIndex >= totalFrames) {
-      useDirectorStore.setState({ currentTime: end });
+      setFrameTime(end, range);
       resolveP();
       return;
     }
     // 先设定下一帧时间，让 r3f 在本帧批次内渲染好，下一次 tick 再采集。
-    useDirectorStore.setState({ currentTime: Math.min(frameIndex / fps, end) });
+    setFrameTime(Math.min(start + frameIndex / fps, end), range);
     requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
@@ -291,7 +343,9 @@ export async function recordCameraMp4(
  */
 export async function exportMultiCamVideos(options: ExportVideoOptions = {}): Promise<void> {
   const fps = options.fps ?? 24;
-  const { cameras } = useDirectorStore.getState().state;
+  const scene = useDirectorStore.getState().state;
+  const { cameras } = scene;
+  const shots = shotList(scene);
   if (cameras.length === 0) throw new Error("当前场景没有相机，无法导出视频");
 
   const sceneName = currentSceneName();
@@ -301,37 +355,77 @@ export async function exportMultiCamVideos(options: ExportVideoOptions = {}): Pr
     currentTime: useDirectorStore.getState().currentTime,
   };
 
-  for (const cam of cameras) {
-    options.onProgress?.(`录制中：${cam.name} …`);
-    let blob: Blob;
-    let ext: string;
-    try {
-      blob = await recordCameraMp4(cam.id, fps, options.onProgress);
-      ext = "mp4";
-    } catch (err) {
-      // MP4 不支持或中途失败：回退 WebM，保证总能出片。
-      if (String((err as Error)?.message).includes("UNSUPPORTED") || err instanceof DOMException) {
-        options.onProgress?.(`${cam.name} 不支持 MP4，回退 WebM …`);
-        blob = await recordCameraPov(cam.id, fps, options.onProgress);
-        ext = "webm";
-      } else {
-        throw err;
-      }
-    }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${sceneName}_${cam.name}.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
-    options.onProgress?.(`已下载：${sceneName}_${cam.name}.${ext}`);
+  const jobs: { cameraId: string; name: string; range?: VideoRange }[] = options.byShot || options.packageShots
+    ? shots.map((shot, index) => ({
+        cameraId: shot.cameraId,
+        name: String(index + 1).padStart(2, "0") + "_" + shot.name,
+        range: { start: shot.start, end: shot.end },
+      }))
+    : cameras.map((camera) => ({ cameraId: camera.id, name: camera.name }));
+  if (options.sequence) {
+    jobs.length = 0;
+    if (shots.length) jobs.push({ cameraId: shots[0].cameraId, name: "连剪预演",
+      range: { start: 0, end: shots.reduce((sum, s) => sum + s.end - s.start, 0), sequence: shots } });
   }
+  if (jobs.length === 0) throw new Error("当前场景没有可导出的相机片段");
 
-  // 恢复进入导出前的视图状态。
-  useDirectorStore.setState({
-    viewMode: before.viewMode,
-    activeCameraId: before.activeCameraId,
-    playing: false,
-    currentTime: before.currentTime,
-  });
+  const files: Record<string, Uint8Array> = {};
+  const filenames: string[] = [];
+  const safeName = (name: string) => name.replace(/[<>:"/\\|?*]/g, "_");
+  try {
+    for (const { cameraId, name, range } of jobs) {
+      options.onProgress?.(`录制中：${name} …`);
+      let blob: Blob;
+      let ext: string;
+      try {
+        blob = await recordCameraMp4(cameraId, fps, options.onProgress, range);
+        ext = "mp4";
+      } catch (err) {
+        // MP4 不支持或中途失败：回退 WebM，保证总能出片。
+        if (String((err as Error)?.message).includes("UNSUPPORTED") || err instanceof DOMException) {
+          options.onProgress?.(`${name} 不支持 MP4，回退 WebM …`);
+          blob = await recordCameraPov(cameraId, fps, options.onProgress, range);
+          ext = "webm";
+        } else {
+          throw err;
+        }
+      }
+      const filename = safeName(sceneName) + "_" + safeName(name) + "." + ext;
+      if (options.packageShots) {
+        files[filename] = new Uint8Array(await blob.arrayBuffer());
+        const still = await shotStill(cameraId, range!.start);
+        files[filename + ".png"] = new Uint8Array(await still.arrayBuffer());
+        filenames.push(filename);
+      } else {
+        downloadVideoFile(blob, filename);
+      }
+      options.onProgress?.("已导出 " + filename);
+    }
+    if (options.packageShots) {
+      const { zipSync, strToU8 } = await import("fflate");
+      const manifest = shots.map((shot, i) => ({ ...shot, file: filenames[i], firstFrame: filenames[i] + ".png" }));
+      files["shots.json"] = strToU8(JSON.stringify({ scene: sceneName, ratio: scene.aspectRatio, fps, shots: manifest }, null, 2));
+      files["scene.json"] = strToU8(JSON.stringify(scene, null, 2));
+      files["分镜说明.txt"] = strToU8(manifest.map(s => s.file + "\n" + s.prompt).join("\n\n"));
+      const zipped = zipSync(files, { level: 0 });
+      downloadVideoFile(new Blob([new Uint8Array(zipped)], { type: "application/zip" }), safeName(sceneName) + "_镜头包.zip");
+    }
+  } finally {
+    // 恢复进入导出前的视图状态。
+    useDirectorStore.setState({
+      viewMode: before.viewMode,
+      activeCameraId: before.activeCameraId,
+      playing: false,
+      currentTime: before.currentTime,
+    });
+  }
+}
+
+function downloadVideoFile(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

@@ -8,6 +8,7 @@ import {
   HandoffMode,
   objectDisplayName,
   SpeedKey,
+  TimeStratum,
   TimelineItem,
 } from "../domain/schema";
 import {
@@ -17,6 +18,13 @@ import {
   itemRange,
 } from "../engine/timeline";
 import { CAMERA_CHANNELS, curveVal, normalizeEase } from "../engine/ease";
+import {
+  directorTimeToLocalFor,
+  findStratum,
+  normalizeStratum,
+  slowStrata,
+  stratumRateAt,
+} from "../engine/timeMap";
 import { flightProfileOf } from "../engine/stance";
 import { waypointKeyframes } from "../engine/path";
 
@@ -55,6 +63,7 @@ const ASSET_NOUN: Record<AssetCategory, string> = {
   nature: "布景",
   structure: "台阶",
   prop: "道具",
+  projectile: "子弹",
 };
 function assetNoun(category: AssetCategory): string {
   return ASSET_NOUN[category] ?? "对象";
@@ -195,6 +204,128 @@ function Playhead({ pxPerSec }: { pxPerSec: number }) {
   );
 }
 
+/**
+ * 一条时间层轨道：把**流速曲线**画成折线。
+ *
+ * ## 为什么画流速而不是画 clip
+ *
+ * 层的语义只有一件事 —— "这段时间世界慢多少"。所以这一行不画任何 clip，只画一条
+ * `y = rate(t)` 的折线：横轴是导演时间，纵轴是流速（对数刻度，让 0.02x~2x 挤在一起也读得出）。
+ * 斜坡的位置/时长直接对应折线的拐点，**所见即所拖**。
+ *
+ * 折线用 SVG polyline（几十个采样点），比 N 个 div 便宜得多，也不会在拖拽时抖动。
+ */
+function StratumLane({
+  stratum,
+  pxPerSec,
+  scaleEnd,
+}: {
+  stratum: TimeStratum;
+  pxPerSec: number;
+  scaleEnd: number;
+}) {
+  const currentTime = useDirectorStore((s) => s.currentTime);
+  const updateRamp = useDirectorStore((s) => s.updateRamp);
+  const setTime = useDirectorStore((s) => s.setTime);
+  const dragRef = useRef<{ rampId: string; originX: number; start: number; end: number } | null>(null);
+  const norm = useMemo(() => normalizeStratum(stratum), [stratum]);
+
+  // 对数纵轴：rate ∈ [0.01, 2] → y ∈ [0, 1]。log2 保证 0.05x 与 0.5x 视觉距离相等。
+  const toY = (rate: number) => {
+    const lo = Math.log2(0.01);
+    const hi = Math.log2(2);
+    const v = Math.log2(Math.min(2, Math.max(0.01, rate)));
+    return 1 - (v - lo) / (hi - lo);
+  };
+  const laneH = 34;
+  const SAMPLES = Math.max(8, Math.min(240, Math.ceil(scaleEnd * 8)));
+  const points = useMemo(() => {
+    const pts: string[] = [];
+    for (let i = 0; i <= SAMPLES; i += 1) {
+      const t = (scaleEnd * i) / SAMPLES;
+      pts.push(`${(t * pxPerSec).toFixed(1)},${(toY(stratumRateAt(norm, t)) * laneH).toFixed(1)}`);
+    }
+    return pts.join(" ");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [norm, pxPerSec, scaleEnd, SAMPLES]);
+
+  const nowRate = stratumRateAt(norm, currentTime);
+  const nowY = toY(nowRate) * laneH;
+
+  const onRampMove = (event: React.PointerEvent, rampId: string, start: number, end: number) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const delta = (event.clientX - drag.originX) / pxPerSec;
+    const len = drag.end - drag.start;
+    let ns = drag.start + delta;
+    ns = clamp(ns, 0, Math.max(0, scaleEnd - len));
+    updateRamp(stratum.id, rampId, { timeStart: ns, timeEnd: ns + len });
+    void start;
+    void end;
+  };
+
+  return (
+    <div className="row stratum-lane" data-track={stratum.id}>
+      <div
+        className="label asset-label"
+        title={`时间层 ${stratum.name ?? stratum.id}：段落跑在层内时间轴上；相机与约束仍按导演时间。`}
+        onClick={() => setTime(0)}
+      >
+        <span className="asset-dot" style={{ background: stratum.color ?? "#8ad1ff" }} />
+        <span className="asset-name">{stratum.name ?? stratum.id}</span>
+        <span className="mono asset-cat">{formatRateLabel(nowRate)}</span>
+      </div>
+      <div className="lane-body" style={{ height: laneH }}>
+        <svg
+          className="rate-curve"
+          width={scaleEnd * pxPerSec}
+          height={laneH}
+          viewBox={`0 0 ${Math.max(1, scaleEnd * pxPerSec)} ${laneH}`}
+          preserveAspectRatio="none"
+        >
+          {/* 1x 参考线：折线穿过它 = 实时。 */}
+          <line x1={0} y1={toY(1)} x2={scaleEnd * pxPerSec} y2={toY(1)} className="rate-ref" />
+          <polyline points={points} fill="none" className="rate-line" />
+        </svg>
+        {(norm.ramps ?? []).map((ramp) => (
+          <div
+            key={ramp.id}
+            className="ramp-band"
+            style={{
+              left: ramp.timeStart * pxPerSec,
+              width: Math.max(3, (ramp.timeEnd - ramp.timeStart) * pxPerSec),
+              borderColor: stratum.color ?? "#8ad1ff",
+            }}
+            title={`斜坡 ${ramp.timeStart.toFixed(2)}s → ${ramp.timeEnd.toFixed(2)}s（导演时间）`}
+            onPointerDown={(event) => {
+              event.stopPropagation();
+              dragRef.current = {
+                rampId: ramp.id,
+                originX: event.clientX,
+                start: ramp.timeStart,
+                end: ramp.timeEnd,
+              };
+              (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+            }}
+            onPointerMove={(event) => onRampMove(event, ramp.id, ramp.timeStart, ramp.timeEnd)}
+            onPointerUp={() => {
+              dragRef.current = null;
+            }}
+          />
+        ))}
+        {/* 活动指针：跟随播放头，显示"此刻这一层多慢"。 */}
+        <div className="rate-now" style={{ left: currentTime * pxPerSec, top: nowY - 4 }}>
+          <span className="mono">{formatRateLabel(nowRate)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const formatRateLabel = (rate: number) =>
+  rate >= 0.995 && rate <= 1.005 ? "1x" : `${rate < 0.1 ? rate.toFixed(3) : rate.toFixed(2)}x`;
+
+/** 时间层轨道的时间→局部时间换算由 store 的 updateRamp 统一处理（斜坡刻度是导演时间）。 */
 export function Timeline() {
   const state = useDirectorStore((s) => s.state);
   const selectedItem = useDirectorStore((s) => s.selectedItem);
@@ -256,6 +387,8 @@ export function Timeline() {
    * 而不是画到右侧面板底下按不着。
    */
   const scaleEnd = Math.max(state.duration, contentEnd);
+  // 时间层轨道：只为"真的不是 1x"的层开行（`slowStrata` 判定），实时场景零占用。
+  const strata = state.strata ?? [];
   const pxPerSec = useMemo(
     () => clamp(laneWidth / Math.max(1, scaleEnd), MIN_PX_PER_SEC, MAX_PX_PER_SEC),
     [laneWidth, scaleEnd],
@@ -451,10 +584,28 @@ export function Timeline() {
     else if (hitStart) setClampHint(BEFORE_ZERO_HINT);
     else setClampHint(null);
 
-    if (drag.item.kind === "segment") setSegmentTime(drag.item.source, nextStart, nextEnd);
-    else if (drag.item.kind === "constraint") setConstraintTime(drag.item.source, nextStart, nextEnd);
-    else if (drag.item.kind === "action") setActionTime(drag.item.source, nextStart, nextEnd);
-    else setCameraMoveTime(drag.item.source, nextStart, nextEnd);
+    // 分层对象的段：时间轴给的是**导演时间**，写回时要换算回**层内时间**
+    //（段的窗口住在层内轴上）。不换算的话，在 0.05x 层上拖 1px 会写进 20 倍的层内时间，
+    // 表现为「拖不动 / 一拖就飞出去」。
+    if (drag.item.kind === "segment") {
+      const owner = state.objects.find((o) => o.id === drag.item!.track);
+      const layer = findStratum(state, owner?.stratumId);
+      if (layer) {
+        setSegmentTime(
+          drag.item.source,
+          directorTimeToLocalFor(state, owner, nextStart),
+          directorTimeToLocalFor(state, owner, nextEnd),
+        );
+      } else {
+        setSegmentTime(drag.item.source, nextStart, nextEnd);
+      }
+    } else if (drag.item.kind === "constraint") {
+      setConstraintTime(drag.item.source, nextStart, nextEnd);
+    } else if (drag.item.kind === "action") {
+      setActionTime(drag.item.source, nextStart, nextEnd);
+    } else {
+      setCameraMoveTime(drag.item.source, nextStart, nextEnd);
+    }
   };
 
   const renderClip = (item: TimelineItem) => {
@@ -772,6 +923,14 @@ export function Timeline() {
         </div>
         <Playhead pxPerSec={pxPerSec} />
         <div className="tracks" id="tracks">
+          {/* 时间层轨道（子弹时间 A 方案）：只在该层真的不是 1x 时出现。
+              一行一条，画出**流速曲线**（斜坡折线）与"此刻"的活动指针 ——
+              导演能直接看见"哪一段时间世界在慢"，而不是去 Inspector 里脑补。 */}
+          {strata
+            .filter((s) => slowStrata({ ...state, strata: [s] }).length > 0)
+            .map((s) => (
+              <StratumLane key={s.id} stratum={s} pxPerSec={pxPerSec} scaleEnd={scaleEnd} />
+            ))}
           {state.objects
             .filter((object) => object.role === "agent" || items.some((item) => item.track === object.id))
             .map((object) => {

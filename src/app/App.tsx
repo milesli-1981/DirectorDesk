@@ -8,9 +8,12 @@ import {
   LEFT_DEFAULT_W,
 } from "../components/ObjectList";
 import { SceneTabs } from "../components/SceneTabs";
+import { DirectorStudio } from "../components/DirectorStudio";
+import { SceneBuilder } from "../components/StreetBuilder";
 import { Timeline } from "../components/Timeline";
 import { WorldView } from "../components/WorldView";
 import { contentEndTime } from "../engine/timeline";
+import { globalRate } from "../engine/timeMap";
 import { exportMultiCamVideos } from "../engine/videoExport";
 import { installHeadlessApi } from "../engine/headlessApi";
 import { useDirectorStore } from "../state/directorStore";
@@ -83,6 +86,18 @@ export function App() {
     }
   }, []);
 
+  // 开发期把 store 挂到 window 上，供 `scripts/shot-*.mjs` 之类的可视化冒烟脚本
+  // 精确定位播放头 / 切视图。生产构建里 `import.meta.env.DEV` 为假，什么都不挂。
+  //
+  // 为什么需要它：时间轴标尺 `#ruler` 的宽度跟着片长与缩放走，14s 的片在窄窗口下
+  // 一秒能有好几十像素，脚本按像素反推时刻很容易点到视口外（实测 seek 全部落在 t=6.0s）。
+  // 视觉回归要可靠，就得有一条不经过像素换算的定位通道。
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    (window as unknown as { __directorStore?: typeof useDirectorStore }).__directorStore =
+      useDirectorStore;
+  }, []);
+
   // 左栏宽度是唯一数据源：抓手拖动与收起 / 展开都只改它，网格列宽由 CSS 变量 --left-w 跟随。
   // 拖动过程中由 resizing 关掉回弹动画，保证跟手；点击胶囊按钮则走带回弹的过渡。
   const [leftWidth, setLeftWidth] = useState(LEFT_DEFAULT_W);
@@ -123,14 +138,16 @@ export function App() {
 
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [streetOpen, setStreetOpen] = useState(false);
 
-  const handleRenderVideo = async () => {
+  const handleRenderVideo = async (byShot = false) => {
     if (exporting) return;
     setExporting(true);
     setExportStatus("准备中…");
     try {
-      await exportMultiCamVideos({ fps: 24, onProgress: setExportStatus });
-      setExportStatus("✓ 完成：已下载各相机视频（MP4）");
+      await exportMultiCamVideos({ fps: 24, byShot, onProgress: setExportStatus });
+      setExportStatus(byShot ? "✓ 已导出镜头片段" : "✓ 已导出各相机视频");
     } catch (error) {
       setExportStatus("✗ " + (error instanceof Error ? error.message : String(error)));
     } finally {
@@ -145,9 +162,13 @@ export function App() {
     let raf = 0;
     let last = performance.now();
     const loop = (now: number) => {
-      const delta = Math.min(0.05, (now - last) / 1000);
+      // delta 是**真实**经过时间；乘全局倍率才是"导演时间"的推进量。
+      // 分层（strata）不参与这里 —— 层的拉伸已经由 solver 在查段时处理掉了
+      // （段的窗口在层内轴上），播放头本身永远走导演时间。
+      const wall = Math.min(0.05, (now - last) / 1000);
       last = now;
       const store = useDirectorStore.getState();
+      const delta = wall * globalRate(store.state);
       // 播放到最后一个「有内容的帧」即结束，而不是走到 state.duration。
       const end = contentEndTime(store.state);
       const next = store.currentTime + delta;
@@ -209,6 +230,8 @@ export function App() {
           DIRECTOR DESK <span>V1.20</span>
         </div>
         <div className="actions">
+          <button type="button" className="studio-primary" disabled={exporting} onClick={() => setStudioOpen(true)}>导演工作台</button>
+          <button type="button" disabled={exporting} onClick={() => setStreetOpen(true)}>一句话搭景</button>
           <button type="button" id="play" onClick={togglePlay}>
             {playing ? "❚❚ Pause" : "▶ Play"}
           </button>
@@ -227,14 +250,19 @@ export function App() {
           <button type="button" id="import" onClick={handleImport}>
             Import
           </button>
-          <button type="button" id="render" onClick={handleRenderVideo} disabled={exporting}>
+          <button type="button" id="render" onClick={() => handleRenderVideo()} disabled={exporting}>
             {exporting ? "Rendering…" : "Render Video"}
+          </button>
+          <button type="button" id="render-shots" onClick={() => handleRenderVideo(true)} disabled={exporting}>
+            Render Shots
           </button>
           {exportStatus && <span className="render-status">{exportStatus}</span>}
         </div>
       </header>
 
       <SceneTabs />
+      {studioOpen && <DirectorStudio close={() => setStudioOpen(false)} />}
+      {streetOpen && <SceneBuilder close={() => setStreetOpen(false)} />}
 
       <PerfProbe />
       <Profiler id="objectList" onRender={slowRender("objectList")}>

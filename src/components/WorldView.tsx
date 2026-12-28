@@ -58,7 +58,7 @@ import {
   stairHandleY,
   stairTreads,
 } from "../engine/stair";
-import { stanceOf } from "../engine/stance";
+import { bodyHeightAt, heightOwnerOf, stanceOf } from "../engine/stance";
 import { arcAtU, arcHeightAt, arcIsFlat } from "../engine/arc";
 import { sampleArcHits } from "../engine/jump";
 import {
@@ -82,12 +82,20 @@ import {
   solveCamera,
 } from "../engine/cameraSolver";
 import { cameraAxis } from "../engine/axis";
-import { EffectComposer, DepthOfField } from "@react-three/postprocessing";
-import type { DepthOfFieldEffect } from "postprocessing";
+import { EffectComposer, DepthOfField, ChromaticAberration, Bloom, Vignette } from "@react-three/postprocessing";
+import type {
+  DepthOfFieldEffect,
+  BloomEffect,
+  ChromaticAberrationEffect,
+  VignetteEffect,
+} from "postprocessing";
 import { bokehScaleForLens, focusRangeForLens, liveShot } from "../engine/shotFocus";
+import { objectRate, stratumRateAt } from "../engine/timeMap";
 import { blockingAssets } from "../engine/occlusion";
 import { segmentRoutePoints } from "../engine/path";
 import { screenToGround, viewRef } from "../engine/viewBridge";
+import { StreetPartMesh, StreetGround } from "./StreetSet";
+import { LayoutModel } from "./LayoutModel";
 import { ASSET_ORDER, ASSET_PRESETS } from "../engine/assetPresets";
 import { groupTemplatesByCategory } from "../domain/templates";
 import {
@@ -104,7 +112,7 @@ import {
 import { ArrayPanel } from "./ArrayPanel";
 import { RadialRing, PointRadialRing, CameraPointRadialRing } from "./RadialRing";
 import { LockBadge } from "./LockBadge";
-import { hasObjectActions } from "../engine/objectActions";
+import { hasObjectActions, markerOwnerRing } from "../engine/objectActions";
 import { planStairLink } from "../engine/stairLink";
 
 const GROUND_PLANE = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -155,7 +163,7 @@ type DragState =
     }
   // moved / origin 用于区分「轻点」与「拖动」：轻点唤起环形菜单，拖动则正常搬点。
   | { kind: "point"; segmentId: string; pointId: string; moved: boolean; origin: Vec2 }
-  | { kind: "endpoint"; segmentId: string; which: "start" | "end" }
+  | { kind: "endpoint"; segmentId: string; which: "start" | "end"; moved: boolean }
   | { kind: "new"; segmentId: string; origin: Vec2; current: Vec2 }
   | { kind: "draw"; objectId: string }
   | { kind: "camerapoint"; moveId: string; pointId: string; moved: boolean; origin: Vec2 }
@@ -439,6 +447,8 @@ function ActorCoordReadout() {
   const state = useDirectorStore((s) => s.state);
   const time = useDirectorStore((s) => s.currentTime);
   const show = useDirectorStore((s) => s.viewMode === "director");
+  // **默认折叠**：它是调试用的读数，不该长期占着画面；展开状态在本次会话里记住。
+  const [open, setOpen] = useState(false);
   const rows = useMemo(() => {
     if (!show) return [];
     return state.objects
@@ -446,9 +456,10 @@ function ActorCoordReadout() {
       .map((o) => {
         const p = objectPosition(state, o.id, time);
         const owner = heightOwnerOf(state, o);
-        const y = pathHeightAt(state, owner, p.x, p.z, time);
         const st = stanceOf(state, o.id, time, p.x, p.z);
-        const render = y + st.pelvisLift + (o.pose?.rootY ?? 0);
+        // 渲染高度与"画布上真正那段 group.position.y"同源（`bodyHeightAt`）—— 读数与画面
+        // 不许有两个出处，否则"读数说贴地、画面在飘"就又成了一场空。
+        const render = bodyHeightAt(state, o, p.x, p.z, time);
         // 三条候选路径同时算出来：`y` 一定等于其中之一，于是"哪条在给它高度"一眼可见。
         const hp = heightProbe(state, owner, o.id, p.x, p.z, time);
         // 脚下那张面 = **不高于脚底**的最高可站立面。上限必须拿**脚底**当起点，不能借
@@ -492,11 +503,25 @@ function ActorCoordReadout() {
       });
   }, [state, time, show]);
   if (!show || rows.length === 0) return null;
+  // **折叠时也报异常数**：收起状态照样一眼看得出"这会儿该不该展开"，而不必靠记忆去盯。
+  const offCount = rows.filter((r) => Math.abs(r.gap) > 0.25 || r.airborne || r.arc).length;
   return (
-    <div className="actor-readout">
-      {/* 版本戳：看不到 `探 v3` 就说明页面跑的不是这份代码（没刷新 / 旧 bundle）。 */}
-      <div className="actor-readout-title">瞬时坐标 · t {time.toFixed(2)}s · 探 v3</div>
-      {rows.map((r) => {
+    <div className={`actor-readout${open ? "" : " is-collapsed"}`}>
+      {/*
+        标题即开关：**默认折叠**（它是调试用的，不该长期占画面），需要时点开。
+        版本戳 `探 v3` 留在标题上 —— 它是"页面跑的是不是这份代码"的判据，收起时也要看得见。
+      */}
+      <button
+        type="button"
+        className="actor-readout-title"
+        onClick={() => setOpen((value) => !value)}
+        title={open ? "收起调试读数" : "展开调试读数（位置 / 渲染高度 / 脚下那张面 / 三条候选路径 / 进度）"}
+      >
+        <span className="actor-readout-caret">{open ? "▾" : "▸"}</span>
+        瞬时坐标 · t {time.toFixed(2)}s · 探 v3 · {rows.length} 人
+        {offCount > 0 ? <span className="bad"> · ⚠ {offCount}</span> : null}
+      </button>
+      {open && rows.map((r) => {
         const off = Math.abs(r.gap) > 0.25;
         return (
           <div className="actor-readout-row" key={r.id}>
@@ -1031,21 +1056,9 @@ function decorAnchor(object: DirectorObject): { x: number; z: number } {
 }
 
 /**
- * 团队队员（自己没有 MOVE 段）该用**谁**去问高度：队首。
- *
- * 队员走的是队首那条路线，但 `pathHeightAt` 是按"它自己有没有段 / 段上的缓动进度"算的 ——
- * 队员没有段 ⇒ 走退化的地面判定，只能从地面抬一个 maxStep ⇒ **上不了楼梯面，在楼梯下方
- * 穿模跑**（巨型楼梯实测：队首 y=5.00，队员 y=0.00）。
+ * 团队队员（自己没有 MOVE 段）该用**谁**去问高度 —— 已挪进 `engine/stance.ts`
+ * （拾取盒也要用同一份，见那里的 `heightOwnerOf` / `bodyHeightAt`）。
  */
-function heightOwnerOf(state: DirectorState, object: DirectorObject): DirectorObject {
-  const hasOwn = state.segments.some((s) => s.object === object.id);
-  if (hasOwn) return object;
-  const g = (state.groups ?? []).find(
-    (x) => x.dynamics && x.members.includes(object.id) && x.members[0] !== object.id,
-  );
-  if (!g) return object;
-  return state.objects.find((o) => o.id === g.members[0]) ?? object;
-}
 
 /**
  * 一个对象的 3D 表示。
@@ -1118,13 +1131,7 @@ const ActorView = memo(function ActorView({ objectId }: { objectId: string }) {
       // y 由几何派生 —— 有弧线的段走弧线（跳跃 / 落差 / 攀爬），否则站到脚下够得着的最高的面上。
       // planar 且无弧线时这就是恒 0 —— 与扩展前的表现逐像素一致。
       // 队员（自己没有段）按**队首**求高度：他走的是队首那条路线（见 `heightOwnerOf`）。
-      const groundY = pathHeightAt(
-        state,
-        heightOwnerOf(state, object),
-        position.x,
-        position.z,
-        currentTime,
-      );
+      const groundY = bodyHeightAt(state, object, position.x, position.z, currentTime);
       groupRef.current.position.set(position.x, groundY, position.z);
       const target =
         distance > 1e-4 ? Math.atan2(dx, dz) : objectFacing(state, objectId, currentTime);
@@ -1139,8 +1146,9 @@ const ActorView = memo(function ActorView({ objectId }: { objectId: string }) {
       const stance = stanceOf(state, objectId, currentTime, position.x, position.z);
       groupRef.current.rotation.x = stance.pitch;
       groupRef.current.rotation.z = stance.roll;
-      // 骨盆抬升：让脚底贴坡面而不是让原点贴面；`Pose.rootY` 是作者额外偏移。
-      groupRef.current.position.y = groundY + stance.pelvisLift + (object.pose?.rootY ?? 0);
+      // `groundY` 已经是"画在多高"（`bodyHeightAt` = 走动高度 + 骨盆抬升 + `Pose.rootY`），
+      // 这里**不能再加一次** —— 那正是"人被画到两倍高"的形状（5.62 → 11.24）。
+      groupRef.current.position.y = groundY;
     }
 
     // Body Motion 与整体位移分离：方块简模自己做起伏；
@@ -1162,10 +1170,12 @@ const ActorView = memo(function ActorView({ objectId }: { objectId: string }) {
   const { w, d, h } = object.footprint;
   const ringR = Math.max(w, d) * 0.7 + 0.16;
 
-  // 方块简模（human 用 HumanoidRig，其它类别用体块）。
+  // 方块简模（human 用 HumanoidRig，projectile 用曳光弹体，其余用体块）。
   const blockBody =
-    object.category === "human" ? (
+    object.model ? <LayoutModel object={object} /> : object.streetPart ? <StreetPartMesh object={object} /> : object.category === "human" ? (
       <HumanoidRig w={w} d={d} h={h} color={color} speedRef={speedRef} pose={object.pose} objectId={objectId} />
+    ) : object.category === "projectile" ? (
+      <ProjectileRig color={color} speedRef={speedRef} length={d} />
     ) : object.topShape === "stair" ? (
       <StairMesh object={object} />
     ) : (
@@ -1322,7 +1332,12 @@ function HumanoidRig({
     const aJ = actionSample.pose.joints;
     const j = pose?.joints ?? {};
     // 静态基线只对站定的角色生效：起步后随速度衰减到 0，让位给步态（见 staticPoseWeight）。
-    const sw = staticPoseWeight(speed);
+    // 用层内速度：慢动作里人在跑，不该被判成"站定"而把静态基线姿势叠回来。
+    const localRate = stratumRateAt(
+      state.strata?.find((s) => s.id === state.objects.find((o) => o.id === objectId)?.stratumId),
+      currentTime,
+    );
+    const sw = staticPoseWeight(speed / Math.max(localRate, 1e-3));
     const combinedX = (n: JointName) => (j[n]?.[0] ?? 0) * sw + (aJ[n]?.[0] ?? 0);
     const loco = actionSample.locomotionScale;
 
@@ -1426,6 +1441,87 @@ function HumanoidRig({
           </mesh>
         </group>
       </group>
+    </group>
+  );
+}
+
+/**
+ * 曳光弹体（`category: "projectile"`）。
+ *
+ * ## 为什么不是一个方块
+ *
+ * 子弹的全部视觉信息就是**速度**。所以这里不用体块，而是：
+ * - **弹头**：沿本地 +Z（= 行进方向，`ActorView` 已把 group 的 yaw 对到速度方向）的小锥体；
+ * - **曳光**：沿 −Z 反向拖一条**加色混合、末端渐隐**的尾迹。
+ *
+ * ## 尾迹长度 = 层流速（这是"看见子弹时间"的关键）
+ *
+ * 尾迹按**世界速度**算长度，但亮度按**层流速**给：流速越低 ⇒ 画面相对静止 ⇒ 尾迹越长越亮。
+ * 于是导演在 0.05x 层上看到的是一条几乎凝住的光带，而同一条子弹回到 1x 后尾迹缩成一点 ——
+ * **"时间被拉丝"这件事变成了可见的物理量**，而不是靠后期糊出来的。
+ * 慢层里 `speed` 本身也小（0.05x），所以直接用速度算长度会得到一条短尾 —— 必须除以流速。
+ */
+function ProjectileRig({
+  color,
+  speedRef,
+  length,
+}: {
+  color: string;
+  speedRef: React.MutableRefObject<number>;
+  length: number;
+}) {
+  const trailRef = useRef<THREE.Mesh>(null);
+  const glowRef = useRef<THREE.MeshBasicMaterial>(null);
+
+  useFrame(() => {
+    const { state, currentTime } = useDirectorStore.getState();
+    const obj = state.objects.find((o) => o.category === "projectile");
+    const rate = objectRate(state, obj, currentTime);
+    const speed = speedRef.current;
+    // 相对速度 = 世界速度 / 层流速。层内 1x 时它就是真实弹速（几百 m/s），
+    // 慢层里被除成"看起来的速度"。用它决定尾迹长度，物理上与"时间被拉长"一致。
+    const apparent = speed / Math.max(rate, 1e-3);
+    const trail = Math.min(6, Math.max(0.06, apparent * 0.06));
+    if (trailRef.current) {
+      trailRef.current.scale.z = trail;
+      // 尾迹从弹体尾部（z=0）向 −Z 延伸：把它挪到中点并让 −Z 端收口。
+      trailRef.current.position.z = -trail / 2;
+    }
+    if (glowRef.current) {
+      // 流速越低越亮：这是"慢世界"的视觉签名。
+      const k = 1 - Math.min(1, Math.max(0, rate) / 1);
+      glowRef.current.opacity = 0.25 + 0.6 * k;
+    }
+    void length;
+  });
+
+  return (
+    <group>
+      {/* 弹头：沿 +Z 的细锥体。emissive 让它在暗场景里也读得出"这是发光的弹头"。 */}
+      <mesh rotation={[Math.PI / 2, 0, 0]} position={[0, 0, 0.02]}>
+        <coneGeometry args={[0.035, 0.16, 10]} />
+        <meshStandardMaterial
+          color={color}
+          emissive={color}
+          emissiveIntensity={2.4}
+          roughness={0.35}
+          metalness={0.2}
+        />
+      </mesh>
+      {/* 曳光：单位长度的 cone 沿 −Z 拉伸，末端（z=−1）半径收敛 = 渐隐。
+          加色混合让它在亮背景上也能读出来，不依赖 Bloom 也能看见。 */}
+      <mesh ref={trailRef} position={[0, 0, -0.5]} rotation={[-Math.PI / 2, 0, 0]}>
+        <coneGeometry args={[0.05, 1, 10, 1, true]} />
+        <meshBasicMaterial
+          ref={glowRef}
+          color={color}
+          transparent
+          opacity={0.7}
+          blending={THREE.AdditiveBlending}
+          depthWrite={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
     </group>
   );
 }
@@ -2660,6 +2756,9 @@ function CameraRig() {
       if (best) {
         focusPoint = best.point;
         focusDistance = best.dist;
+      } else if (camObj?.focusMark) {
+        focusPoint = camObj.focusMark;
+        focusDistance = Math.hypot(focusPoint[0] - camX, focusPoint[1] - camY, focusPoint[2] - camZ);
       } else {
         // 画面内没有演员：退到较深对焦距离，保证整场景不糊。
         focusDistance = Math.max(8, focusDistance);
@@ -2691,40 +2790,104 @@ function CameraRig() {
 }
 
 /**
- * 景深 / 焦外虚化：只在「镜头视角」挂载，导演总览视角保持全清晰（要看清机位与轴线）。
+ * 镜头质感（镜头视角专用）：景深 + 子弹时间时才出现的辉光、色散与暗角。
  *
- * 对焦点跟随当前镜头的 target——过肩时那是远处的主体，前景肩膀因此自然虚化；
- * 清晰范围由焦距与对焦距离按真实光学推导（长焦 / 近距离 → 景深极浅），详见 engine/shotFocus。
+ * ## 为什么没有 MotionBlur
+ *
+ * `@react-three/postprocessing` v3 / `postprocessing` 6.39 **不提供**运动模糊 pass
+ * （它们的 effect 列表里没有；`MotionBlurEffect` 也不存在）。要真运动模糊得上
+ * `realism-effects` 或自己写 velocity-buffer pass —— 那是另一个量级的工作。
+ *
+ * ## 用什么替代，以及为什么它对子弹时间是对的
+ *
+ * 子弹时间的视觉签名其实是三件事：**世界边缘在拉开**、**曳光在发亮**、**注意力被压向中心**。
+ * 这里的组合正好一对一：
+ * - `ChromaticAberration`（offset 随慢层流速增大）→ 边缘拉开。真实运动模糊沿速度方向拉丝，
+ *   屏幕空间拿不到逐物体速度，但**径向色散**能给出"世界在往外撑"的读感，且强度可以
+ *   直接由慢层流速驱动 —— 这是**可量化的**：offset ∝ 1/rate，1x 时恒为 0。
+ * - `Bloom`（intensity 随流速抬）→ 曳光弹体在慢世界里发亮。
+ * - `Vignette`（darkness 随流速抬）→ 视觉注意力收到中心，是电影调色而非物理。
+ *
+ * 1x 时三者全部回到扩展前的数值，**逐像素一致**。
  */
-function CameraDepthOfField() {
-  const effect = useRef<DepthOfFieldEffect>(null);
+/* ------------------------------------------------------------ Interaction */
+/**
+ * 镜头后期的三个 pass，全部由**慢层流速**驱动。
+ *
+ * ## 为什么没有 MotionBlur
+ *
+ * `postprocessing` 6.39 **不提供**任何形式的运动模糊（`MotionBlurEffect` 不存在，
+ * 也没给出 velocity buffer 接口），而本项目的运动全部来自 `solver` 的解析求解
+ * （位置是 `f(state, t)` 的闭式），GPU 端没有运动历史 —— 写真运动模糊需要另建
+ * 一整套累积缓冲。所以这里用屏幕空间的近似组合：
+ * - `ChromaticAberration`（offset ∝ 1/rate）→ 画面边缘在拉开，读作"刚才镜头动过"
+ * - `Bloom`（intensity ∝ 1/rate）→ 慢世界里的高光发亮
+ * - `Vignette`（darkness ∝ 1/rate）→ 注意力收到中心，是调色而非物理
+ *
+ * 用 `1/rate` 而不是 `1-rate`：越慢越糊是反比关系，线性映射会让 0.5x 和 0.08x
+ * 看起来几乎一样。
+ *
+ * 1x 时三者全部回到扩展前的数值，**逐像素一致**。
+ */
+function CameraLook() {
+  const dof = useRef<DepthOfFieldEffect>(null);
+  const bloom = useRef<BloomEffect>(null);
+  const ca = useRef<ChromaticAberrationEffect>(null);
+  const vignette = useRef<VignetteEffect>(null);
+  // 注意：这里**不**用 `useDirectorStore((s) => slowStrata(s.state).length > 0)` 之类的 selector。
+  // 它每次都返回新信息（而且 `slowStrata` 内部要过滤 + 规范化），在 React 19 的
+  // `useSyncExternalStore` 下会触发 "The result of getSnapshot should be cached"
+  // 并进而无限重渲染。逐帧更新直接读 `getState()` 就够了。
 
-  // 每帧直接改写 effect，而不是走 props——否则更新对焦点会触发 React 重渲染。
+  // 每帧直接改写 effect，而不是走 props —— 否则更新对焦点会触发 React 重渲染。
   useFrame(() => {
-    const dof = effect.current;
-    if (!dof) return;
-    if (!dof.target) dof.target = new THREE.Vector3();
-    dof.target.set(liveShot.focusPoint[0], liveShot.focusPoint[1], liveShot.focusPoint[2]);
-    // focusRange 是世界单位（米）：对焦点前后完全清晰的区间，越小景深越浅。
-    dof.cocMaterial.focusRange = focusRangeForLens(liveShot.lensMm, liveShot.focusDistance);
-    dof.bokehScale = bokehScaleForLens(liveShot.lensMm);
+    const { state, currentTime } = useDirectorStore.getState();
+    const d = dof.current;
+    if (d) {
+      if (!d.target) d.target = new THREE.Vector3();
+      d.target.set(liveShot.focusPoint[0], liveShot.focusPoint[1], liveShot.focusPoint[2]);
+      // focusRange 是世界单位（米）：对焦点前后完全清晰的区间，越小景深越浅。
+      d.cocMaterial.focusRange = focusRangeForLens(liveShot.lensMm, liveShot.focusDistance);
+      d.bokehScale = bokehScaleForLens(liveShot.lensMm);
+    }
+    // 当前时刻画面里**最慢**的那一层的流速（导演时间上的此刻）。多速率取 min ——
+    // 观感由最慢的那层主导。
+    let rate = 1;
+    for (const raw of state.strata ?? []) {
+      rate = Math.min(rate, stratumRateAt(raw, currentTime));
+    }
+    const k = Math.min(1, Math.max(0, 1 / Math.max(rate, 1e-3) - 1)) / 11.5;
+    if (ca.current) {
+      // offset 是 UV 单位；0.006 ≈ 1080p 下 6px，肉眼可辨又不至于糊成一片。
+      const o = ca.current.offset;
+      o.set(0.006 * k, 0.0035 * k);
+    }
+    if (bloom.current) bloom.current.intensity = 0.18 * k;
+    if (vignette.current) vignette.current.darkness = 0.5 * k;
   });
 
   return (
     <EffectComposer>
       <DepthOfField
-        ref={effect}
+        ref={dof}
         target={liveShot.focusPoint}
         focusRange={focusRangeForLens(liveShot.lensMm, liveShot.focusDistance)}
         bokehScale={bokehScaleForLens(liveShot.lensMm)}
       />
+      {/* 这三个 pass **恒定挂载**，不按「有没有慢层」条件增删。
+          条件挂载会让 EffectComposer 的 children 变化 → 整个 composer 被重建 →
+          重建期间触发 store 读取 → `Maximum update depth exceeded`（切场景时必崩，实测过）。
+          恒挂 + 参数归零时在画面上等同于不存在。 */}
+      <ChromaticAberration ref={ca} offset={[0, 0]} radialModulation modulationOffset={0.15} />
+      <Bloom ref={bloom} intensity={0} luminanceThreshold={0.6} mipmapBlur />
+      <Vignette ref={vignette} eskil={false} offset={0.28} darkness={0} />
     </EffectComposer>
   );
 }
 
-/* ------------------------------------------------------------ Interaction */
 
 function Interaction() {
+  const hasStreet = useDirectorStore(s => !!s.state.street || !!s.state.layout);
   const dragRef = useRef<DragState | null>(null);
   const [ghost, setGhost] = useState<Vec2 | null>(null);
   const drawingRef = useRef(false);
@@ -2899,6 +3062,12 @@ function Interaction() {
         if (object && hasObjectActions(store.state, object, store.currentTime)) {
           store.openRing(drag.id);
         }
+      } else if (drag.kind === "endpoint" && !drag.moved) {
+        // 轻点起终点把手：**打开它的主人对象**的环（把手自己无菜单，见
+        // `markerOwnerRing`）。对象身上压着自己路线起点把手时（走完第一段楼梯就是这样），
+        // 否则会"点人什么菜单都不出"、第二段再也安排不了。拖动时（moved）照旧只移把手。
+        const ownerId = markerOwnerRing(store.state, drag.segmentId, store.currentTime);
+        if (ownerId) store.openRing(ownerId);
       } else if (drag.kind === "point" && !drag.moved) {
         // 轻点路径点（按下未拖动）：唤起环形菜单做 Line/Curve 切换或删除。
         store.openPointRing(drag.pointId);
@@ -3022,7 +3191,12 @@ function Interaction() {
           });
         } else {
           store.selectPoint(null);
-          beginDrag({ kind: "endpoint", segmentId: marker.segmentId, which: marker.id });
+          beginDrag({
+            kind: "endpoint",
+            segmentId: marker.segmentId,
+            which: marker.id,
+            moved: false,
+          });
         }
         capturePointer(event);
         return;
@@ -3295,6 +3469,13 @@ function Interaction() {
       if (Math.hypot(point.x - drag.origin.x, point.z - drag.origin.z) > 0.15) drag.moved = true;
       store.movePathPoint(drag.segmentId, drag.pointId, point.x, point.z);
     } else if (drag.kind === "endpoint") {
+      // 与路径点同一条约定：超过阈值才算「拖动」—— 抬手时才分得清"轻点要菜单"还是"真的搬点"。
+      const ep = store.state.segments.find((s) => s.id === drag.segmentId);
+      const ex = drag.which === "start" ? ep?.startX : ep?.endX;
+      const ez = drag.which === "start" ? ep?.startZ : ep?.endZ;
+      if (ex !== undefined && ez !== undefined && Math.hypot(point.x - ex, point.z - ez) > 0.15) {
+        drag.moved = true;
+      }
       store.moveEndpoint(drag.segmentId, drag.which, point.x, point.z);
     } else if (drag.kind === "stairpoint") {
       // 拖楼梯路径点：只改这一个点的 x/z，坡度 / 转角平台 / 踏步全部自动重算。
@@ -3371,7 +3552,7 @@ function Interaction() {
         <planeGeometry args={[GROUND_HALF * 2, GROUND_HALF * 2]} />
         <meshStandardMaterial color="#101725" roughness={0.95} />
       </mesh>
-      <GroundGrid />
+      {!hasStreet && <GroundGrid />}
 
       {heightTarget ? <HeightHandle object={heightTarget} onGrab={grabHeight} /> : null}
       <ArcPreviewLayer onGrabApex={grabApex} />
@@ -3666,6 +3847,8 @@ function RadialLayer() {
 /* ------------------------------------------------------------- World view */
 
 function WorldScene() {
+  const street = useDirectorStore(s => s.state.street);
+  const layout = useDirectorStore(s => s.state.layout);
   const viewMode = useDirectorStore((s) => s.viewMode);
   const viewLocked = useDirectorStore((s) => s.viewLocked);
   const dragging = useDirectorStore((s) => s.dragging);
@@ -3682,6 +3865,12 @@ function WorldScene() {
       <CameraZoom />
       <ViewPanControls />
       <CameraRig />
+      {street && <>
+        <color attach="background" args={[street.ruined ? "#b9aea1" : "#b5c7cf"]} />
+        <fog attach="fog" args={[street.ruined ? "#b9aea1" : "#b5c7cf",street.length*.65,street.length*2.4]} />
+      </>}
+      {layout && <color attach="background" args={[layout.sky]} />}
+      {(street || layout) && <StreetGround />}
       <ambientLight intensity={0.8} />
       <directionalLight position={[14, 24, 10]} intensity={1.1} />
       <Interaction />
@@ -3702,7 +3891,7 @@ function WorldScene() {
       <CameraProxies />
       <ActionAxisLine />
       <RadialLayer />
-      {viewMode === "camera" ? <CameraDepthOfField /> : null}
+      {viewMode === "camera" ? <CameraLook /> : null}
       <OrbitControls
         makeDefault
         enablePan={false}

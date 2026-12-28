@@ -50,6 +50,26 @@ import {
   segmentVertexY,
 } from "../src/engine/pathHeight";
 import { objectsOnTop, restsOn, settleStack, stackChain, translateStack, stackParentMap, isStackBottom } from "../src/engine/stack";
+import {
+  directorTimeToLocal,
+  hasSlowMotion,
+  normalizeStratum,
+  objectLocalTime,
+  slowStrata,
+  stratumDirectorTime,
+  stratumLocalTime,
+  stratumRateAt,
+} from "../src/engine/timeMap";
+import {
+  BULLET_TIME_PRESETS,
+  DEFAULT_BULLET_PRESET,
+  buildBulletSegment,
+  buildBulletTimeStratum,
+  bulletLocalFlightEnd,
+  bulletTimeDirectorSpan,
+} from "../src/engine/bulletTime";
+import { bulletDemoScene } from "./bulletScene";
+import type { TimeStratum } from "../src/domain/schema";
 import { arraySlots, arrayCount, ArraySpec } from "../src/engine/array";
 import {
   dragReachHint,
@@ -88,10 +108,14 @@ import {
 } from "../src/engine/stairLink";
 import { planStairWalk } from "../src/engine/stairWalk";
 import { hitObjectRay, hitStairPathPointScreen } from "../src/engine/pick";
+import { markerOwnerRing } from "../src/engine/objectActions";
+import { connectToPreviousEnd } from "../src/engine/stairWalk";
 import {
   AIRBORNE_EPS,
   airborneOf,
   arcPitchOf,
+  bodyHeightAt,
+  heightOwnerOf,
   pelvisLiftOf,
   slopeDegOf,
   stanceOf,
@@ -3416,11 +3440,75 @@ console.log("\n[33] 抽象楼梯（整体建模：坡度 + 总高 + 拐弯）");
         // 还能取到平台顶 ⇒ 抬升量 ≈ 整个楼梯的高度 ⇒ 人被画到两倍高（作者实测 5.62 → 11.24）。
         const wp0 = objectPosition(world5, "WK9", 0.4);
         const st0 = stanceOf(world5, "WK9", 0.4, wp0.x, wp0.z);
+        // (h) **拾取盒必须和看得见的人同高**。斜射线（模拟从机位看到的那一枪）对着
+        //     "画面上的人"：必须命中他。旧实现里盒子取 `standingHeightFor`（被
+        //     `baseY + maxStep` 封顶、留在底下那一层），射线会**擦着盒子上面过去** ⇒
+        //     选不中 ⇒ 弹不出环形菜单、后续操作全断（作者报的正是这个）。
+        const aimY = bodyHeightAt(world5, walker, wp.x, wp.z, 3);
+        const eye = new THREE.Vector3(wp.x + 12, aimY + 12, wp.z + 12);
+        const shot = new THREE.Ray(
+          eye,
+          new THREE.Vector3(wp.x, aimY + 1, wp.z).sub(eye).normalize(),
+        );
+        check(
+          "§33 连台阶：对着画面上的人点，能选中他（拾取盒与他同高）",
+          hitObjectRay(world5, 3, shot, 0.7)?.object.id,
+          "WK9",
+        );
+        // (i) 反面：**隔着楼**的演员不该抢走那面墙的点击（优先只限"同一深度档"，见
+        //     `MOVABLE_PRIORITY_MARGIN`）。墙在 z∈[-3,3]、演员在 z=-10（墙后 8m 开外）。
+        {
+          const wall = box("WB1", 0, 0, 6, 6, 5);
+          const behind = actor("WB2", 0, -10, 0);
+          const wb: MoveSegment = {
+            ...seg("WB3", "WB2", [0, -10], [0, -16], { timeStart: 0, timeEnd: 2 }),
+            points: [],
+          };
+          const worldW: DirectorState = { ...scene([wall, behind], "terrain"), segments: [wb] };
+          const eyeW = new THREE.Vector3(0, 2, 20);
+          const shotW = new THREE.Ray(eyeW, new THREE.Vector3(0, 1, 0).sub(eyeW).normalize());
+          check(
+            "§33 连台阶：隔着楼的演员不抢走那面墙的点击",
+            hitObjectRay(worldW, 0, shotW, 0.7)?.object.id,
+            "WB1",
+          );
+        }
         check(
           "§33 连台阶：坡脚处骨盆抬升 ≈ 0（抬升量不把人抬到两倍高）",
           st0.pelvisLift < 0.35,
           true,
         );
+        // (j) **第一段走完之后，第二段仍然安排得了**。走完第一段，演员身上多了一条 MOVE
+        //     段（人正好站在它起点上）、层高也变成路线起点那一层 —— 菜单不能因此消失，
+        //     而且轻点那个压在他身上的起点把手也必须能打开他的环（作者卡住的正是这里）。
+        check(
+          "§33 连台阶：走完第一段后「走上去」仍在菜单里（第二段安排得了）",
+          objectActions(world5, walker, 3).some((a) => a.id === "WALK_STAIR"),
+          true,
+        );
+        check(
+          "§33 连台阶：轻点起终点把手 → 打开主人的环（点人物不会什么都不出）",
+          markerOwnerRing(world5, "WS9", 3),
+          "WK9",
+        );
+        // (k) **接上一段的终点**：两条楼梯各锚在自己的坡脚上，到达点 ≠ 下一条的起步点 ——
+        //     新段的路线必须从上一段**实际走到的**终点起步，否则接缝处瞬移。
+        {
+          const prev: MoveSegment = {
+            ...seg("WSP", "WK9", [0, 0], [9, 9], { timeStart: 0, timeEnd: 4 }),
+            points: [],
+          };
+          const next: Array<{ x: number; z: number }> = [
+            { x: 12, z: 12 },
+            { x: 14, z: 14 },
+          ];
+          const joined = connectToPreviousEnd(world5, prev, next);
+          check("§33 连台阶：第二段路线接在第一段终点（不瞬移）", joined[0], { x: 9, z: 9 });
+          check("§33 连台阶：接上之后路线只多一个首点", joined.length, next.length + 1);
+          // 已经重合就不动它（逐像素不变）。
+          const same = connectToPreviousEnd(world5, prev, [{ x: 9, z: 9 }, { x: 12, z: 12 }]);
+          check("§33 连台阶：首点已重合时不加多余点", same.length, 2);
+        }
         // 反面：真跳跃（非平弧）仍给出离地量 —— 这条规则没有被顺手改没。
         const jump: MoveSegment = {
           ...seg("WJ9", "WK9", [low.x, low.z], [low.x + 4, low.z], { timeStart: 0, timeEnd: 2 }),
@@ -3899,6 +3987,398 @@ console.log("\n[36] 名字显示：场景三态 vs 个体（**场景更高一级
       sceneTakesOverNames(undefined),
     ],
     [true, true, false, false],
+  );
+}
+
+console.log("\n[37] 时间层：层内时间映射（子弹时间的数学地基）");
+
+// 这一组钉的是**不变量**，不是具体数值 —— 数值会随预设调整变，不变量不会。
+// 其中三条曾真实破过，值得留在这里当回归网：
+//   ① 层内时间严格单调（破了 ⇒ 拖时间轴时物体位置抖动）；
+//   ② 层内时间 = ∫rate（破了 ⇒ 斜坡中段物体位置偏早，曾偏 0.16s）；
+//   ③ 缓出后回到 1x（破了 ⇒ 时间慢下来就再也回不去）。
+{
+  const strata: TimeStratum[] = [
+    { id: "S1", scale: 1, ramps: [] },
+    { id: "S2", scale: 0.5, ramps: [] },
+    { id: "S3", scale: 1, ramps: [{ id: "a", timeStart: 1, timeEnd: 2, fromScale: 1, toScale: 0.05, ease: [0.42, 0, 0.58, 1] }] },
+    {
+      id: "S4",
+      scale: 1,
+      ramps: [
+        { id: "a", timeStart: 0.2, timeEnd: 0.6, fromScale: 1, toScale: 0.05, ease: [0, 0, 1, 1] },
+        { id: "b", timeStart: 4.29, timeEnd: 4.74, fromScale: 0.05, toScale: 1, ease: [0, 0, 0.58, 1] },
+      ],
+    },
+    { id: "S5", scale: 1, ramps: [{ id: "a", timeStart: 0, timeEnd: 0.5, fromScale: 1, toScale: 0.2, ease: [0.42, 0, 1, 1] }, { id: "b", timeStart: 0.3, timeEnd: 1, fromScale: 0.9, toScale: 0.2, ease: [0, 0, 1, 1] }] },
+  ];
+
+  // ① 无层 = 恒等（向后兼容：没有 strata 的老场景必须逐值不变）。
+  check(
+    "[37] 无层 ⇒ g(t) = t（老场景逐值不变）",
+    [stratumLocalTime(undefined, 0), stratumLocalTime(undefined, 3.7)],
+    [0, 3.7],
+  );
+
+  // ② 恒定倍率层：g(t) = s·t。
+  check(
+    "[37] 恒定倍率层 g(t) = s·t",
+    [stratumLocalTime(strata[1], 2), stratumLocalTime(strata[1], 8)],
+    [1, 4],
+  );
+
+  // ③ 严格单调 —— 拖时间轴不抖的前提。
+  for (const s of strata) {
+    let mono = true;
+    let prev = -Infinity;
+    for (let t = 0; t <= 20; t += 0.002) {
+      const v = stratumLocalTime(s, t);
+      if (v < prev - 1e-9) {
+        mono = false;
+        break;
+      }
+      prev = v;
+    }
+    check(`[37] 层内时间严格单调（${s.id}）`, [mono], [true]);
+  }
+
+  // ④ 层内时间 = ∫rate（数值积分参照，折点处分段 Simpson）。
+  const integralRef = (st: TimeStratum, t: number): number => {
+    const norm = normalizeStratum(st);
+    const knots = new Set<number>([0, t]);
+    for (const r of norm.ramps ?? []) {
+      if (r.timeStart > 0 && r.timeStart < t) knots.add(r.timeStart);
+      if (r.timeEnd > 0 && r.timeEnd < t) knots.add(r.timeEnd);
+    }
+    const arr = [...knots].sort((a, b) => a - b);
+    let acc = 0;
+    for (let i = 0; i < arr.length - 1; i += 1) {
+      const mid = (arr[i] + arr[i + 1]) / 2;
+      for (const [p, q] of [
+        [arr[i], mid],
+        [mid, arr[i + 1]],
+      ] as [number, number][]) {
+        const n = 4096;
+        const h = (q - p) / n;
+        let sm = stratumRateAt(norm, p) + stratumRateAt(norm, q);
+        for (let k = 1; k < n; k += 1) sm += stratumRateAt(norm, p + k * h) * (k % 2 ? 4 : 2);
+        acc += (sm * h) / 3;
+      }
+    }
+    return acc;
+  };
+  for (const s of strata) {
+    for (const t of [0.3, 0.8, 1.5, 3, 5, 9]) {
+      const got = stratumLocalTime(s, t);
+      const want = integralRef(s, t);
+      // 阈值 1e-5s：积分表在 overshoot 陡曲线上的截断误差实测 ~1e-6s，恒定不累积。
+      check(
+        `[37] g(t) = ∫rate（${s.id} @ ${t}s）`,
+        [Math.abs(got - want) < 1e-5],
+        [true],
+      );
+    }
+  }
+
+  // ⑤ 缓出之后回到 1x —— 「时间慢下来能回去」这条最容易在改模型时丢掉。
+  check(
+    "[37] 缓出后流速回到 1x（时间能恢复）",
+    [
+      stratumRateAt(strata[3], 0.1),
+      stratumRateAt(strata[3], 1.0),
+      stratumRateAt(strata[3], 4.0),
+      stratumRateAt(strata[3], 5.0),
+    ],
+    [1, 0.05, 0.05, 1],
+  );
+
+  // ⑥ 反解往返。
+  for (const s of [strata[3], strata[4]]) {
+    for (const lt of [0.1, 0.5, 2]) {
+      const t = stratumDirectorTime(s, lt);
+      check(`[37] 反解往返（${s.id} 层内 ${lt}s）`, [Math.abs(stratumLocalTime(s, t) - lt) < 1e-7], [true]);
+    }
+  }
+
+  // ⑦ 重叠斜坡：裁掉重叠部分（不丢弃整条，除非被完全吃掉）。
+  // S5 = rampA[0,0.5] + rampB[0.3,1] ⇒ B 的起点被推到 0.5，仍是一条 [0.5,1]。
+  // 若不裁，层内时间会把 [0.3,0.5] 积分两次（实测偏 0.16s）。
+  const cropped = normalizeStratum(strata[4]).ramps ?? [];
+  check(
+    "[37] 重叠斜坡起点被推到前一条之后（不重复积分）",
+    [cropped.length, Number(cropped[1]?.timeStart.toFixed(3))],
+    [2, 0.5],
+  );
+  // 被完全吃掉的一条会整条丢弃。
+  const eaten = normalizeStratum({
+    id: "E",
+    scale: 1,
+    ramps: [
+      { id: "a", timeStart: 0, timeEnd: 1, fromScale: 1, toScale: 0.1 },
+      { id: "b", timeStart: 0.2, timeEnd: 0.5, fromScale: 0.5, toScale: 0.2 },
+    ],
+  });
+  check("[37] 被完全吃掉的斜坡整条丢弃", [(eaten.ramps ?? []).length], [1]);
+
+  // ⑧ 后期与 Timeline 轨道只为「真的有慢」的层挂载（实时场景零开销）。
+  // 注意 S2 是 `scale: 0.5` 的**恒定**慢层（无斜坡），它同样算慢 —— 不该被漏掉。
+  const flat = { revision: 1, duration: 5, aspectRatio: "16:9", objects: [], segments: [], handoffs: [], constraints: [], cameras: [], cameraMoves: [], cameraJunctions: [], actions: [], groups: [], strata } as unknown as Parameters<typeof slowStrata>[0];
+  check(
+    "[37] slowStrata 含恒定慢层与斜坡层",
+    [slowStrata(flat).map((s) => s.id)],
+    [["S2", "S3", "S4", "S5"]],
+  );
+  check(
+    "[37] 1x 层不报（Timeline 不多开一行）",
+    [slowStrata({ ...flat, strata: [{ id: "X", scale: 1, ramps: [] }] } as unknown as Parameters<typeof hasSlowMotion>[0]).length],
+    [0],
+  );
+  const none = { ...flat, strata: [{ id: "X", scale: 1, ramps: [] }] } as unknown as Parameters<typeof hasSlowMotion>[0];
+  check("[37] 全 1x ⇒ hasSlowMotion = false", [hasSlowMotion(none)], [false]);
+}
+
+console.log("\n[38] 子弹时间预设：段窗口在层内轴上（换算最容易抄错的地方）");
+
+// 这一组钉的是「导演时间 ↔ 层内时间」的换算。示例场景 JSON 是脚本生成的，
+// 但**任何手改场景**都会碰到同一处换算，所以把它做成可复算的断言。
+{
+  const preset = DEFAULT_BULLET_PRESET;
+  const at = preset.inRamp.duration;
+  const st = buildBulletTimeStratum(preset, at);
+
+  // 层基准必须是 1x：慢速只存在于斜坡之间，否则恢复期无处安放。
+  check("[38] 层基准 = 1x（慢速只在斜坡之间）", [normalizeStratum(st).scale], [1]);
+
+  // 缓入 → 缓出（真正的子弹时间形状）。
+  const slow = stratumRateAt(st, at + preset.inRamp.duration + 0.05);
+  const back = stratumRateAt(st, stratumDirectorTime(st, preset.flightSeconds) + preset.outRamp!.duration + 0.1);
+  check(
+    "[38] 形状 = 1x → 慢 → 1x",
+    [Math.abs(slow - preset.scale) < 1e-9, Math.abs(back - 1) < 1e-9],
+    [true, true],
+  );
+
+  // 段窗口（层内）→ 导演时间：必须**显著**拉长，否则慢动作看不出来。
+  const span = bulletTimeDirectorSpan(st, at, bulletLocalFlightEnd(preset));
+  check(
+    "[38] 层内弹道在导演时间上被拉长（≥ 4x）",
+    [span.end - span.start > preset.flightSeconds * 4],
+    [true],
+  );
+
+  // 缓出的起点必须**不早于**子弹飞完的那一刻（早了就变成"时间恢复了子弹还在飘"）。
+  const flightEnd = stratumDirectorTime(st, preset.flightSeconds);
+  const ramps = normalizeStratum(st).ramps ?? [];
+  const outRamp = ramps[ramps.length - 1];
+  check(
+    "[38] 缓出起点 ≥ 子弹飞完时刻（层内/导演两轴不混）",
+    [outRamp.timeStart >= flightEnd - 1e-6],
+    [true],
+  );
+
+  // 弹道段本身：窗口写在层内轴上。
+  const seg = buildBulletSegment("B1", { x: 0, z: 0 }, { x: 10, z: 0 }, preset.flightSeconds);
+  check(
+    "[38] 弹道段窗口 = 层内 [0, flight]",
+    [seg.timeStart, seg.timeEnd],
+    [0, preset.flightSeconds],
+  );
+}
+
+
+// 一句话定义：
+//
+// > **场景 / 物体时间冻结，但相机还在自由移动。**
+//
+// 这句话有**两个可测的量**，两条都要成立：
+//
+//   冻结窗口内  人物世界位移  很小   （"冻住"）
+//   冻结窗口内  相机世界位移  很大   （"自由"）
+//
+// 这一组直接拿 `objectPosition` 与 `solveCamera` 的解算结果相减 —— 它们都是纯函数，
+// 不需要浏览器。之前用屏幕像素去量是错的路子：相机绕行时人物在画面里也会移，
+// 像素位移分不清"世界动了"还是"相机动了"。
+{
+  const scene = bulletDemoScene();
+  const stratum = normalizeStratum(scene.strata?.[0] as TimeStratum);
+  const ramps = stratum.ramps ?? [];
+  const t0 = ramps[0]?.timeStart ?? 0;
+  const t1 = ramps[ramps.length - 1]?.timeStart ?? scene.duration;
+
+  // ── 结构前提：世界在慢层，全局总闸是 1 ──────────────────────────────
+  const agents = scene.objects.filter((o) => o.role !== "set");
+  check(
+    "[40] 所有 agent 都挂在慢层（否则是「只有子弹慢」，不是世界冻结）",
+    [agents.every((o) => o.stratumId === "BULLET_TIME")],
+    [true],
+  );
+  check(
+    "[40] timeScale = 1（全局总闸会让摄影机一起变慢）",
+    [(scene.timeScale ?? 1) === 1],
+    [true],
+  );
+
+  // ── 量 1：世界在冻结窗口内几乎不动 ────────────────────────────────
+  const walkA = objectPosition(scene, "M17", t0 + 0.02);
+  const walkB = objectPosition(scene, "M17", t1 - 0.02);
+  const walkMove = Math.hypot(walkB.x - walkA.x, walkB.z - walkA.z);
+  const windowSec = t1 - t0;
+  // 8 秒 × 0.05x × 3.2 m/s ≈ 1.28m。阈值 2.5m 留足余量。
+  check(
+    `[40] 冻结窗口(${windowSec.toFixed(1)}s)内人物世界位移 ${walkMove.toFixed(2)}m < 2.5m`,
+    [walkMove < 2.5],
+    [true],
+  );
+
+  // 对照：同一段行程，挂层比不挂层**多花多少导演时间**。
+  // 这条钉住"位移小是因为慢层生效"，而不是"路程本来就短"或"段没生效"。
+  //
+  // **为什么量"耗时"而不是量"某窗口内的位移"**：
+  // 段的层内窗口只有 0.4s，不挂层时 0.4 导演秒就走完了 1.28m 然后定住。
+  // 任何短窗口在不挂层的情况下都接近走完，位移比值被段末截断，量出来只有 2~5 倍
+  // （实测 2.8 倍，斜坡没走完时甚至只有 2 倍）。而"同一段路多花 20 倍时间"才是
+  // 慢层的本质，且不受截断影响。
+  const unfrozen: DirectorState = {
+    ...scene,
+    objects: scene.objects.map((o) => (o.id === "M17" ? { ...o, stratumId: undefined } : o)),
+  };
+  const walkSeg = scene.segments.find((s) => s.id === "SEG_M17");
+  const walkGoalX = (walkSeg?.endX ?? -4.2) - 0.01;
+  const timeToFinish = (s: DirectorState) => {
+    for (let t = 0; t <= 30; t += 0.02) {
+      if (objectPosition(s, "M17", t).x >= walkGoalX) return t;
+    }
+    return Number.POSITIVE_INFINITY;
+  };
+  const finishSlow = timeToFinish(scene);
+  const finishFast = timeToFinish(unfrozen);
+  // 阈值 5 而不是 20：满档流速是 0.05x（= 20 倍），但**缓入斜坡占了开头 0.27s**
+  // —— 那段时间流速从 1x 往下掉，层内时间推进得飞快，整段行程的"平均倍速"因此只有
+  // 8~11 倍而不是 20。冻结期**稳定段**内的 20 倍由下面那条（世界速度 = 现实速度 ×
+  // 流速）单独钉住。这里只保证"慢层确实把世界拖慢了"这个方向，没有被截断伪造。
+  check(
+    `[40] 走完同一段行程：挂层 ${finishSlow.toFixed(2)}s vs 不挂层 ${finishFast.toFixed(2)}s` +
+      `（${(finishSlow / Math.max(finishFast, 1e-9)).toFixed(1)} 倍 ⇒ 慢层真的把世界拖慢了）`,
+    [finishSlow > finishFast * 5],
+    [true],
+  );
+
+  // ── 量 2：相机在同一窗口内大幅移动 ────────────────────────────────
+// `ResolvedCamera.position` 是 `Vec3` = `[x, y, z]` 元组（不是 three 的 Vector3）。
+  const dist3 = (a: readonly [number, number, number], b: readonly [number, number, number]) =>
+    Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  const camA = solveCamera(scene, "CAM_ORBIT", t0 + 0.02);
+  const camB = solveCamera(scene, "CAM_ORBIT", t1 - 0.02);
+  if (!camA || !camB) {
+    check("[40] CAM_ORBIT 应能解算", [false], [true]);
+  } else {
+    const camChord = dist3(camA.position, camB.position);
+    // **量路径累计长度，不是首尾直线距离（弦长）。**
+    // 环绕超过 180° 时弦长会反向变小：270° 的弦（8.5m）比 210° 的弦（11.6m）还短，
+    // 但相机明明走得更多。用弦长会把"转得更多"误判成"动得更少"（踩过一次）。
+    let camPath = 0;
+    let prev = camA;
+    for (let t = t0 + 0.05; t <= t1 + 1e-9; t += 0.05) {
+      const cur = solveCamera(scene, "CAM_ORBIT", t);
+      if (cur) {
+        if (prev) camPath += dist3(prev.position, cur.position);
+        prev = cur;
+      }
+    }
+    // 270° 环绕 + 6m 取景距离 ⇒ 弧长约 28m。阈值 12m 只抓"相机基本没动"这种退化。
+    check(
+      `[40] 冻结窗口内相机路径长 ${camPath.toFixed(2)}m（首尾弦长 ${camChord.toFixed(2)}m）> 12m（"自由"）`,
+      [camPath > 12],
+      [true],
+    );
+
+    // 核心对比：**同一时间窗口内，人几乎不动、相机大幅移动**。
+    // 这才是那句话的字面含义，两条都成立才算子弹时间。
+    // 阈值 20：实测约 34 倍（28m vs 0.84m）。定 20 而不是 10，是要在"相机有运动"
+    // 和"相机运动压过主体"之间留一道明确的门槛 —— 比值掉到 10 以下时，
+    // 画面就开始读成"冻住的静帧"了。
+    check(
+      `[40] 相机路径 ${camPath.toFixed(1)}m ≫ 人物位移 ${walkMove.toFixed(2)}m（比值 > 20）`,
+      [camPath / Math.max(walkMove, 1e-6) > 20],
+      [true],
+    );
+  }
+
+  // ── 对照机位：同一冻结世界，相机不动 ⇒ 没有相对运动 ────────────────
+  const lockA = solveCamera(scene, "CAM_LOCK", t0 + 0.02);
+  const lockB = solveCamera(scene, "CAM_LOCK", t1 - 0.02);
+  if (lockA && lockB) {
+    const lockMove = dist3(lockA.position, lockB.position);
+    check(
+      `[40] 对照机位 CAM_LOCK 在同窗口只动 ${lockMove.toFixed(2)}m（静止 ⇒ 画面里没有任何相对运动）`,
+      [lockMove < 0.6],
+      [true],
+    );
+  }
+
+  // ── 冻结确实会解冻：窗口之后流速回到 1x ──────────────────────────
+  // 这里**不能**量人物位移：段的层内窗口只有 0.4s，冻结期结束时已经走完，
+  // 解冻后人物站在终点一动不动 —— 位移恒为 0，会误判成"时间没恢复"。
+  // 「时间恢复」的直接证据是**流速曲线**，不是某个对象的位移。
+  const frozenRate = stratumRateAt(stratum, (t0 + t1) / 2);
+  const thawedRate = stratumRateAt(stratum, t1 + 1);
+  check(
+    `[40] 流速：冻结期 ${frozenRate.toFixed(3)}x → 解冻后 ${thawedRate.toFixed(2)}x（回到实时）`,
+    [frozenRate < 0.1 && thawedRate > 0.95],
+    [true],
+  );
+
+  // 冻结期 vs 人物世界速度：0.05 × 3.2 = 0.16 m/s，量出来的应与之同量级。
+  const frozenSpeed = walkMove / windowSec;
+  check(
+    `[40] 人物世界速度 ${frozenSpeed.toFixed(3)} m/s ≈ 3.2 × ${frozenRate.toFixed(2)} = ${(3.2 * frozenRate).toFixed(3)}`,
+    [Math.abs(frozenSpeed - 3.2 * frozenRate) < 0.12],
+    [true],
+  );
+}
+
+console.log("\n[41] 动作片段与时间层同轴：慢动作里姿态不能被换掉");
+
+// 这一组钉的是本轮修掉的一个真实 bug，其症状**极像"设计如此"**：
+// 进入慢动作后，跑步的人变成站立 —— 看起来像"子弹时间里人不动了"，
+// 实际是 `actionPoseAt` 拿**导演时间**去查住在**层内时间轴**上的片段，
+// `time > clip.timeEnd` 让片段整条失效，姿态回落 idle。
+//
+// 「保持运动状态」是子弹时间的核心，判据必须可测：
+//   ① 慢动作全程 `run` 片段仍然生效；
+//   ② 振荡相位（摆腿）跟着层内时间一起慢 —— 不是 1x 频率配 0.15x 位移（脚滑）。
+{
+  const scene = bulletDemoScene();
+  const ramp0 = scene.strata![0].ramps![0];
+  // 缓入结束后的稳定段：那里流速恒定，量相位才有意义
+  const inStable = ramp0.timeEnd + 0.5;
+  const tEnd = scene.strata![0].ramps!.slice(-1)[0].timeStart - 0.2;
+
+  // ① 片段在慢动作里不失效
+  const mid = (inStable + tEnd) / 2;
+  check("[41] 慢动作中 run 片段仍生效（gait=run，不回落 idle）", [actionPoseAt(scene, "M17", mid).gait], ["run"]);
+  check("[41] 重复求值稳定（纯函数）", [actionPoseAt(scene, "M17", mid).gait], ["run"]);
+
+  // ② 相位随层内时间变慢：同样 Δt 的导演时间，层内推进量应 ≈ Δt × rate
+  const dt = 0.4;
+  const dLocal =
+    stratumLocalTime(scene.strata![0], inStable + dt) - stratumLocalTime(scene.strata![0], inStable);
+  const rate = stratumRateAt(scene.strata![0], inStable);
+  check(
+    `[41] 稳定段：导演 ${dt}s 内层内只推进 ${dLocal.toFixed(4)}s（= dt × ${rate}）`,
+    [Math.abs(dLocal - dt * rate) < 1e-4],
+    [true],
+  );
+  check("[41] 层内推进远小于导演推进（摆腿跟着慢，否则脚滑）", [dLocal < dt * 0.3], [true]);
+
+  // ③ 慢动作里人物确实仍在移动（是"慢"，不是"定格"）
+  const p0 = objectPosition(scene, "M17", inStable);
+  const p1 = objectPosition(scene, "M17", inStable + dt);
+  const moved = Math.hypot(p1.x - p0.x, p1.z - p0.z);
+  check(
+    `[41] 慢动作中人物仍在移动 ${moved.toFixed(3)}m/${dt}s = ${(moved / dt).toFixed(3)} m/s（非 0）`,
+    [moved > 0.0005],
+    [true],
   );
 }
 

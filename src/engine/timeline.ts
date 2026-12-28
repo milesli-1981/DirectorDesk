@@ -1,4 +1,34 @@
-import { DirectorState, TimelineItem } from "../domain/schema";
+import { DirectorObject, DirectorState, MoveSegment, TimelineItem } from "../domain/schema";
+import { findStratum, stratumDirectorTime } from "./timeMap";
+
+/**
+ * 一个片段在**导演时间轴**上的区间。
+ *
+ * 分层对象的段窗口写在**层内时间轴**上，所以同一段 `[0, 0.4]` 在 0.1x 层上实际要占
+ * 4 秒导演时间。时间轴、播放结束判定、导出时长都必须读换算后的值，否则慢层对象会被
+ * 算早（子弹只飞了 10% 就被判定"内容结束"）。
+ *
+ * 不分层的对象原样返回 —— 与扩展前逐值一致。
+ */
+export function directorRange(
+  state: DirectorState,
+  owner: Pick<DirectorObject, "stratumId"> | undefined,
+  timeStart: number,
+  timeEnd: number,
+): { start: number; end: number } {
+  const stratum = findStratum(state, owner?.stratumId);
+  if (!stratum) return { start: timeStart, end: timeEnd };
+  return { start: stratumDirectorTime(stratum, timeStart), end: stratumDirectorTime(stratum, timeEnd) };
+}
+
+/** 片段版（按 `segment.object` 找它所属的层）。 */
+export function segmentDirectorRange(
+  state: DirectorState,
+  segment: MoveSegment,
+): { start: number; end: number } {
+  const owner = state.objects.find((o) => o.id === segment.object);
+  return directorRange(state, owner, segment.timeStart, segment.timeEnd);
+}
 
 /** Timeline 只是 Director State 的一个视图，不持有独立数据。 */
 export function buildTimelineItems(state: DirectorState): TimelineItem[] {
@@ -71,7 +101,8 @@ export function itemRange(
 ): { start: number; end: number } | null {
   if (item.kind === "segment") {
     const segment = state.segments.find((s) => s.id === item.source);
-    return segment ? { start: segment.timeStart, end: segment.timeEnd } : null;
+    // 分层对象的段窗口在层内轴上 ⇒ 换算到导演时间，时间轴上才画得对。
+    return segment ? segmentDirectorRange(state, segment) : null;
   }
   if (item.kind === "constraint") {
     const constraint = state.constraints.find((q) => q.id === item.source);
@@ -122,14 +153,18 @@ export function contentEndCause(state: DirectorState): ContentEndCause {
     if (end > best.end) best = { end, ...cause };
   };
 
-  state.segments.forEach((segment) =>
-    consider(segment.timeEnd, {
+  state.segments.forEach((segment) => {
+    // 分层对象的段窗口在**层内时间轴**上 ⇒ 换算成导演时间再比大小。
+    // 0.1x 层上一段层内 0.4s 实际占 4s 导演时间；不换算会把内容末尾算早，
+    // 播放/导出在子弹飞到 10% 时就结束。
+    const { end } = segmentDirectorRange(state, segment);
+    consider(end, {
       kind: "segment",
       id: segment.id,
       owner: segment.object,
       label: `${segment.id} · ${segment.type}`,
-    }),
-  );
+    });
+  });
   state.constraints.forEach((constraint) =>
     consider(constraint.timeEnd, {
       kind: "constraint",
@@ -174,5 +209,11 @@ export function rawContentEnd(state: DirectorState): number {
 export function contentEndTime(state: DirectorState): number {
   const end = rawContentEnd(state);
   if (end <= 0) return state.duration;
+  // 有时间层时**不再拿 duration 当硬上限**。
+  //
+  // 慢层上的段在导演时间上被拉长（0.1x 层上一层 0.4s 占 4s），末尾很容易超出作者当初设的
+  // duration —— 而 duration 的含义是「不分层内容的时间轴长度」。此时若照旧 Math.min 夹取，
+  // 子弹会在飞到 10% 时被判定"内容结束"并静默截短成片（正是本函数注释里警告的那种截短）。
+  if ((state.strata ?? []).length > 0) return end;
   return Math.min(end, state.duration);
 }

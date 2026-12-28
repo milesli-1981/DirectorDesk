@@ -8,12 +8,17 @@
     "build": "tsc -b && vite build",
     "check:types": "tsc --noEmit -p tsconfig.scripts.json",
     "check:3d": "npm run -s check:types && node scripts/check-3d.mjs",
+    "gen:bullet": "esbuild scripts/gen-bullet-scene.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/gen-bullet.mjs --log-level=warning && node node_modules/.cache/gen-bullet.mjs",
+    "gen:slow": "esbuild scripts/gen-slow-scene.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/gen-slow.mjs --log-level=warning && node node_modules/.cache/gen-slow.mjs",
+    "shot:bullet": "node scripts/shot-bullet.mjs",
+    "stress:bullet": "node scripts/stress-bullet.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
     "@react-three/drei": "^10.7.4",
     "@react-three/fiber": "^9.4.0",
     "@react-three/postprocessing": "^3.1.1",
+    "fflate": "~0.8.3",
     "mp4-muxer": "^5.2.2",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",

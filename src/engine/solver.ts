@@ -19,6 +19,7 @@ import { Rect, setRects } from "./occlusion";
 import { blockingRects, blockingRectsForSegment, routeHeightFor } from "./avoidance";
 import { locomotionOfId } from "./locomotion";
 import { curveVal, normalizeEase } from "./ease";
+import { objectLocalTime } from "./timeMap";
 import { stairBounds } from "./stair";
 
 /**
@@ -77,32 +78,42 @@ export function routeObstaclesFor(state: DirectorState, segment: MoveSegment): R
   return blockingRectsForSegment(state, segment).filter((r) => !canStraddle(state, o, r));
 }
 
-/** 无驱动（Segment / Constraint）时的基础位置。 */
+/**
+ * 无驱动（Segment / Constraint）时的基础位置。
+ *
+ * `time` 是**导演时间**；这里在入口映射成该对象所在时间层的**层内时间**再查段
+ * （段的 `timeStart/timeEnd` 属于层内时间轴 —— 见 `engine/timeMap.ts`）。
+ * 不在任何层里的对象 `g(t) = t`，与扩展前逐值一致。
+ *
+ * 注意：**调用点必须传导演时间**。本函数是唯一做映射的地方，重复映射会把时间压两次
+ * （表现为"越慢越慢"）。段窗口的显式判断在 `objectPosition` 内用同一条规则换算。
+ */
 function basePosition(state: DirectorState, o: DirectorObject, time: number): Vec2 {
+  const local = objectLocalTime(state, o, time);
   const ss = state.segments
     .filter((s) => s.object === o.id)
     .sort((a, b) => a.timeStart - b.timeStart);
 
   if (ss.length === 0) return { x: o.x, z: o.z };
   // 第一个 Segment 开始前，对象停在它自己的 ORIGIN。
-  if (time < ss[0].timeStart) return { x: o.x, z: o.z };
+  if (local < ss[0].timeStart) return { x: o.x, z: o.z };
 
   // 环境（set 资产）参与运动求解：路径被挡时 agent 实际走绕行折线。
   // 例外：群队锚点要把「编队骑得过去」的小障碍排除掉——它们不该掰弯整条线路，
   // 而由队员在 local avoidance 里从石头两侧分流绕过（见 canStraddle 注释）。
   // **按段取**（`routeObstaclesFor`）：停在哪一段就按那一段的端点层高判，见那里的说明。
-  const active = ss.find((s) => time >= s.timeStart && time <= s.timeEnd);
-  if (active) return segmentPosition(active, time, routeObstaclesFor(state, active));
+  const active = ss.find((s) => local >= s.timeStart && local <= s.timeEnd);
+  if (active) return segmentPosition(active, local, routeObstaclesFor(state, active));
 
   // 停留位置同样取绕行折线的端点，避免停在障碍内部。
-  const prev = [...ss].reverse().find((s) => time > s.timeEnd);
+  const prev = [...ss].reverse().find((s) => local > s.timeEnd);
   if (prev) {
     const route = segmentRoutePoints(prev, routeObstaclesFor(state, prev));
     const last = route[route.length - 1];
     return { x: last.x, z: last.z };
   }
 
-  const next = ss.find((s) => time < s.timeStart);
+  const next = ss.find((s) => local < s.timeStart);
   if (next) {
     const route = segmentRoutePoints(next, routeObstaclesFor(state, next));
     return { x: route[0].x, z: route[0].z };
@@ -362,7 +373,10 @@ function groupInfluenceOffset(state: DirectorState, objectId: string, time: numb
   const anchorObjForRoute = state.objects.find((o) => o.id === anchorId);
   const anchorRoute = anchorObjForRoute ? basePosition(state, anchorObjForRoute, time) : anchor;
   const useArc = route.segs.length > 0;
-  const sAnchor = useArc ? anchorArcLength(route, time) : 0;
+  // 队首的弧长里程也走它自己的层内时间：锚点若在慢层里，队员与它同层才对得上里程。
+  const sAnchor = useArc
+    ? anchorArcLength(route, objectLocalTime(state, anchorObjForRoute, time))
+    : 0;
 
   // —— 局部避让（Local Avoidance）· 侧向分流绕行 ——
   // 静态 set 仅作障碍（agent 间不做避让）。只让「自己期望位」与障碍冲突的队员让位，
@@ -758,6 +772,10 @@ export function objectPosition(
   if (!o) return { x: 0, z: 0 };
   if (stack.has(objectId)) return basePosition(state, o, time);
 
+  // 段窗口属于**层内时间轴**（见 timeMap），所以「此刻是否正被某段驱动」也必须用层内时间判断。
+  // 约束窗口反过来是导演时间（约束不分层）—— 这是刻意的：摄影机与意图都属"现实侧"。
+  const local = objectLocalTime(state, o, time);
+
   const others = state.constraints.filter((q) => q.subject === objectId && q !== skip);
   const active = others.find((q) => time >= q.timeStart && time <= q.timeEnd);
 
@@ -766,7 +784,7 @@ export function objectPosition(
     const target = state.objects.find((item) => item.id === active.target);
     const off = target ? followOffset(state, active, stack) : null;
     if (target && off) {
-      // 跟随目标取基础位置（applyDynamics=false），引力场只在最外层叠加一次。
+      // 跟随目标取基础位置（applyDynamics=false），引力场只在被调用方被映射一次。
       const b = objectPosition(state, active.target, time, new Set([...stack, objectId]), undefined, false);
       result = { x: b.x + off.x, z: b.z + off.z };
     } else {
@@ -776,19 +794,20 @@ export function objectPosition(
     // 自己正被自己的 MOVE 段驱动、且此刻没有任何约束 ⇒ 位置**就是**那一段的路线，直接返回：
     // 后面叠加的编队动力学（惯性低通 / 队员分离 / 引力场）会把队首从路线上揉下来 ——
     // 巨型楼梯实测：x 与路线一致、z 却被拉回对象自身的 z（支撑归 0 ⇒ 整队掉到地面绕行）。
+    // 「正被驱动」用层内时间 `local` 判（段的窗口在层内轴上）。
     !active &&
-    state.segments.some((s) => s.object === objectId && time >= s.timeStart && time <= s.timeEnd)
+    state.segments.some((s) => s.object === objectId && local >= s.timeStart && local <= s.timeEnd)
   ) {
     return basePosition(state, o, time);
   } else if (
-    state.segments.some((s) => s.object === objectId && time >= s.timeStart && time <= s.timeEnd)
+    state.segments.some((s) => s.object === objectId && local >= s.timeStart && local <= s.timeEnd)
   ) {
     result = basePosition(state, o, time);
   } else {
-    // 没有驱动时保持最近一次驱动结束的姿态，而不是弹回 ORIGIN。
+    // 没有驱动时保持最近一次驱动结束姿态（层内时间），而不是弹回 ORIGIN。
     let hold: { end: number; pose: Vec2 } | null = null;
     for (const s of state.segments) {
-      if (s.object === objectId && time >= s.timeEnd && (!hold || s.timeEnd > hold.end)) {
+      if (s.object === objectId && local > s.timeEnd && (!hold || s.timeEnd > hold.end)) {
         hold = { end: s.timeEnd, pose: { x: s.endX, z: s.endZ } };
       }
     }
@@ -851,16 +870,18 @@ export function objectFacing(state: DirectorState, objectId: string, time: numbe
 
   // 静止时沿用即将执行 / 刚执行完的 Segment 方向，避免朝向突变为默认值
   // （否则「3/4 背跟」这类相对朝向的机位会在 Segment 起点瞬移）。
+  // 段的窗口在层内时间轴上 ⇒ 用 `local` 判"即将/刚完"，不是导演时间。
+  const local = objectLocalTime(state, state.objects.find((item) => item.id === objectId), time);
   const own = state.segments
     .filter((segment) => segment.object === objectId)
     .sort((a, b) => a.timeStart - b.timeStart);
-  const upcoming = own.find((segment) => time < segment.timeStart);
+  const upcoming = own.find((segment) => local < segment.timeStart);
   if (upcoming) {
     const dxs = upcoming.endX - upcoming.startX;
     const dzs = upcoming.endZ - upcoming.startZ;
     if (Math.hypot(dxs, dzs) > 1e-4) return Math.atan2(dxs, dzs);
   }
-  const finished = [...own].reverse().find((segment) => time > segment.timeEnd);
+  const finished = [...own].reverse().find((segment) => local > segment.timeEnd);
   if (finished) {
     const dxs = finished.endX - finished.startX;
     const dzs = finished.endZ - finished.startZ;

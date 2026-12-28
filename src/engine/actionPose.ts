@@ -1,6 +1,7 @@
 import { ActionClip, ActionKind, DirectorState, JointName, Pose } from "../domain/schema";
 import { POSE_PRESETS, isGaitKind } from "./poses";
 import { airborneOf } from "./stance";
+import { objectLocalTime } from "./timeMap";
 
 /** 静态姿势类：坐下 / 蹲下时腿部不再走/跑摆动（locomotionScale → 0）。 */
 const STATIC_KINDS = new Set<ActionKind>(["stand", "sit", "crouch"]);
@@ -125,8 +126,20 @@ export function actionPoseAt(
   time: number,
 ): ActionSample {
   const actions = state.actions ?? [];
+  // **先把导演时间换算成层内时间**再查片段。
+  //
+  // 动作片段与段（MOVE）住在**同一条**时间轴上：对象挂了时间层，它的段窗口是层内秒。
+  // 于是人物的 `run` 片段若写作层内 `[0, 3.7]`，导演 4s 时就该仍然生效 ——
+  // 但直接拿导演时间去比，`4 > 3.7` 会让片段**整条失效**，姿态立刻回落 idle。
+  //
+  // 实测症状：进入子弹时间后，人物从「奔跑」变成「站立」，而位置还在极慢地挪。
+  // 那不是子弹时间，那是**改变了运动状态** —— 正是这个 bug 最像"动作被换掉"的原因。
+  //
+  // 不在任何层里的对象 `g(t) = t`，与扩展前逐值一致。
+  const obj = state.objects.find((o) => o.id === objectId);
+  const t = objectLocalTime(state, obj, time);
   const active = actions.filter(
-    (a) => a.object === objectId && time >= a.timeStart && time <= a.timeEnd,
+    (a) => a.object === objectId && t >= a.timeStart && t <= a.timeEnd,
   );
   const joints: Pose["joints"] = {};
   let locoSuppress = 0;
@@ -134,18 +147,21 @@ export function actionPoseAt(
 
   for (const clip of active) {
     // 角度来自唯一出处（kind 预设 / 自定义库 + 渐入 + 振荡），这里只负责累加。
-    const angles = clipJointAngles(state, clip, time);
+    // **传层内时间 `t`**：振荡相位（周期性手势 / 摆腿）必须跟着世界一起慢下来。
+    // 若传导演时间，人物会在 0.16 m/s 的位移上以 1x 频率摆腿 —— 脚在地上滑行。
+    const angles = clipJointAngles(state, clip, t);
     for (const key of Object.keys(angles) as JointName[]) {
       const cur = joints[key]?.[0] ?? 0;
       joints[key] = [cur + (angles[key]?.[0] ?? 0), 0, 0];
     }
-    if (STATIC_KINDS.has(clip.kind)) locoSuppress = Math.max(locoSuppress, clipBlend(clip, time));
+    if (STATIC_KINDS.has(clip.kind)) locoSuppress = Math.max(locoSuppress, clipBlend(clip, t));
     // 步态类片段指定"怎么走"；多个时以最后一个为准。
     if (isGaitKind(clip.kind)) gait = clip.kind as GaitMode;
   }
 
   // 离地兜底：仅当**没有**显式姿态类片段时才叠加（作者的姿势永远优先）。
-  const airJoints = airborneJointAngles(state, objectId, time);
+  // 用层内时间：起跳 / 滞空 / 落地三段的分界也是层内秒，否则慢层里滞空会被拉长 20 倍。
+  const airJoints = airborneJointAngles(state, objectId, t);
   if (airJoints && !active.some(isAuthorPoseClip)) {
     for (const key of Object.keys(airJoints) as JointName[]) {
       const v = airJoints[key]?.[0] ?? 0;

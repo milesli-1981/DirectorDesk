@@ -42,7 +42,7 @@ import { objectTop } from "../engine/ground";
 import { nameVisible } from "../engine/nameVisibility";
 import { placeObject } from "../engine/place";
 import { DEFAULT_STAIR_WIDTH, insertBend, planStairLink } from "../engine/stairLink";
-import { planStairWalk, StairWalkDirection } from "../engine/stairWalk";
+import { connectToPreviousEnd, planStairWalk, StairWalkDirection } from "../engine/stairWalk";
 import { settleStack, stackChain } from "../engine/stack";
 import { arraySlots, ArraySpec } from "../engine/array";
 import { DragReachHint } from "../engine/reach";
@@ -54,11 +54,35 @@ import {
   DirectorObject,
   FORMATION_MORPH_SECONDS,
   FormationKind,
+  TimeRamp,
+  TimeStratum,
 } from "../domain/schema";
+import { clampScale, findStratum, normalizeRamp, normalizeStratum, strataOf } from "../engine/timeMap";
+import {
+  BULLET_STRATUM_ID,
+  buildBulletTimeStratum,
+  DEFAULT_BULLET_PRESET,
+  findBulletTimePreset,
+  planBulletTime,
+} from "../engine/bulletTime";
 import { formationSlotOf } from "../engine/solver";
 import { findTemplate } from "../domain/templates";
 
 const CAMERA_COLORS = ["#c792ea", "#67a7ff", "#63d39b", "#f0a35a", "#ff7b91", "#8ad1ff"];
+
+/**
+ * 时间层 / 斜坡的 id 生成。
+ *
+ * 与 `addAsset` 那套"按类别计数 + 跳过已存在"的做法不同，这里用**时间戳 + 随机后缀**：
+ * 时间层的数量级是个位数，计数法在"删掉中间一条再新建"时会撞 id，而悬空 id
+ * 会让求解器静默把对象当成分层对象（层找不到 → `objectLocalTime` 返回原值，其实安全，
+ * 但 Inspector 会显示一个指向空层的下拉项）。用随机后缀从源头避免。
+ */
+let timeLayerSeq = 0;
+function newTimeLayerId(prefix: "STRATUM" | "RAMP"): string {
+  timeLayerSeq += 1;
+  return `${prefix}_${Date.now().toString(36)}${timeLayerSeq.toString(36)}`;
+}
 
 /**
  * 手绘路径的抽稀容差（米）：小于此偏离的采样点视为手抖，合并掉。
@@ -366,6 +390,12 @@ interface DirectorStore {
   currentTime: number;
   playing: boolean;
   zoom: number;
+  /**
+   * 最近一次装子弹时间时它在**导演时间轴**上的占用区间（Timeline / HUD 画这一段用）。
+   * `null` = 还没装过。注意这与 `state.strata` 里的斜坡不同：斜坡描述流速，
+   * 这里描述「子弹时间这一整段在片子里占多久」。
+   */
+  bulletTimeSpan: { start: number; end: number } | null;
   selectedKind: SelectionKind;
   selectedId: string;
   selectedItem: string | null;
@@ -449,6 +479,31 @@ interface DirectorStore {
   reorderObject: (dragId: string, targetId: string) => void;
   /** 锁定 / 解锁资产：锁定后不可通过拖拽移动位置（防误触），仍可点选以便解锁。 */
   toggleLock: (id: string) => void;
+  /* ------------------------------------------------ 时间层（Time Stratum） */
+  /**
+   * 全局时间倍率（1 = 实时）。**不分层**：作用于所有对象与相机，
+   * 时间轴长度不变、只是放慢播放。与 `strata` 的区别见 `DirectorState.timeScale`。
+   */
+  setTimeScale: (scale: number) => void;
+  /** 新建时间层。`partial` 可预置 scale / ramps（B 方案的命名预设走这里）。 */
+  addStratum: (partial?: Partial<TimeStratum>) => void;
+  /** 改层属性（name / scale / color / locked）。`id` 不可改。 */
+  updateStratum: (id: string, patch: Partial<Omit<TimeStratum, "id" | "locked">> & { locked?: boolean }) => void;
+  /** 删层：引用它的对象自动退回「不分层」，不留悬空 id。锁定的层不可删。 */
+  removeStratum: (id: string) => void;
+  /** 加斜坡（流速过渡段）。时刻是**导演时间**，可直接在 Timeline 上拖. */
+  addRamp: (stratumId: string, partial?: Partial<TimeRamp>) => void;
+  /** 改斜坡（拖动 / 改缓动 / 改 fromScale）。 */
+  updateRamp: (stratumId: string, rampId: string, patch: Partial<Omit<TimeRamp, "id">>) => void;
+  /** 删斜坡。 */
+  removeRamp: (stratumId: string, rampId: string) => void;
+  /** 把对象挂到某个时间层（传空 = 退回不分层，走导演时间）。 */
+  setObjectStratum: (objectId: string, stratumId: string | undefined) => void;
+  /**
+   * B 方案：一键装一套子弹时间命名预设（建层 / 换斜坡 / 撑 duration）。
+   * @param at 斜坡起点的导演时间，省略则用预设自己的默认值。
+   */
+  installBulletTime: (presetId?: string, at?: number) => void;
   /**
    * 新增资产。
    * @param at 落点。`y` = 射线拾取到的层高；`terrain` = 本次拖放强制按 3D 语义（按住 Shift）。
@@ -503,7 +558,9 @@ interface DirectorStore {
   importScene: (json: string) => void;
   persist: () => void;
   // —— 片场 / 场景页管理 ——
-  addScene: () => void;
+  addScene: (initial?: DirectorState, name?: string) => void;
+  setShotOrder: (ids: string[]) => void;
+  setBuildingOpen: (building: string, open: boolean) => void;
   switchScene: (id: string) => void;
   renameScene: (id: string, name: string) => void;
   renameStage: (name: string) => void;
@@ -939,6 +996,7 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
       }
       // 否则视为连续编辑（如拖拽），合并到上一条历史项，不重复压栈。
     } else if (next && next.manifest) {
+      lastEditTime = 0;
       rawSet({ past: [], future: [] });
     }
     rawSet(partial, replace);
@@ -1039,6 +1097,7 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
     currentTime: 0,
     playing: false,
     zoom: 1,
+    bulletTimeSpan: null,
     selectedKind: "object",
     selectedId: "M17",
     selectedItem: null,
@@ -1047,7 +1106,15 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
     hoverMarker: null,
     radialTarget: null,
     viewMode: "director",
-    activeCameraId: "CAM_A",
+    // 首屏的 `activeCameraId` 必须**跟着实际加载出来的场景走**，不能硬编码。
+    //
+    // 原来写死 "CAM_A"，而首屏的场景来自 localStorage / `scene_examples`，两者毫无关系
+    // —— 于是打开一个没有 CAM_A 的场景时，`activeCameraId` 指向一台不存在的相机。
+    // 平时不显眼（Director 视图不用它），但一切到 Camera 视图，求解器就拿到
+    // `undefined` 的取景目标：画面全黑、或者 HUD 显示一个根本没有的机位。
+    // 这个 bug 是写"按相机装配"的功能时顺带撞出来的：装配函数报「找不到相机 CAM_A」，
+    // 而 Inspector 里那台相机明明在列表里。
+    activeCameraId: init.activeState.cameras[0]?.id ?? null,
     viewLocked: false,
     pathDrawMode: false,
     stairLinkFrom: null,
@@ -1284,6 +1351,182 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
         };
       }),
 
+    /* ------------------------------------------------ 时间层（Time Stratum） */
+
+    setTimeScale: (scale) =>
+      set((store) => ({
+        state: {
+          ...store.state,
+          revision: store.state.revision + 1,
+          timeScale: clampScale(scale, 1),
+        },
+      })),
+
+    addStratum: (partial) =>
+      set((store) => {
+        const id = partial?.id ?? newTimeLayerId("STRATUM");
+        if (findStratum(store.state, id)) return {};
+        const stratum = normalizeStratum({
+          id,
+          name: partial?.name ?? "子弹时间",
+          scale: partial?.scale ?? 0.1,
+          ramps: partial?.ramps ?? [],
+          color: partial?.color ?? "#8ad1ff",
+        });
+        return {
+          state: {
+            ...store.state,
+            revision: store.state.revision + 1,
+            strata: [...strataOf(store.state), stratum],
+          },
+        };
+      }),
+
+    updateStratum: (id, patch) =>
+      set((store) => {
+        const strata = strataOf(store.state);
+        if (!strata.some((s) => s.id === id)) return {};
+        return {
+          state: {
+            ...store.state,
+            revision: store.state.revision + 1,
+            strata: strata.map((s) => (s.id === id ? { ...s, ...patch, id } : s)),
+          },
+        };
+      }),
+
+    removeStratum: (id) =>
+      set((store) => {
+        const strata = strataOf(store.state);
+        const target = strata.find((s) => s.id === id);
+        if (!target || target.locked) return {};
+        return {
+          state: {
+            ...store.state,
+            revision: store.state.revision + 1,
+            strata: strata.filter((s) => s.id !== id),
+            // 引用它的对象退回「不分层」，绝不能留下悬空 id。
+            objects: store.state.objects.map((o) =>
+              o.stratumId === id ? { ...o, stratumId: undefined } : o,
+            ),
+          },
+        };
+      }),
+
+    /**
+     * 斜坡的增删改。斜坡时刻是**导演时间**（时间轴上看得见的那条），
+     * 所以可以直接在 Timeline 上拖；被拖到与别的斜坡重叠时，求解器会自动裁剪
+     * （见 `timeMap.deconflictRamps`），这里只做排序保证 UI 读起来稳定。
+     */
+    addRamp: (stratumId, partial) =>
+      set((store) => {
+        const strata = strataOf(store.state);
+        const target = strata.find((s) => s.id === stratumId);
+        if (!target || target.locked) return {};
+        const ramp: TimeRamp = {
+          id: partial?.id ?? newTimeLayerId("RAMP"),
+          timeStart: partial?.timeStart ?? 0,
+          timeEnd: partial?.timeEnd ?? 0.5,
+          fromScale: partial?.fromScale,
+          toScale: partial?.toScale,
+          ease: partial?.ease ?? [0.42, 0, 0.58, 1],
+        };
+        return {
+          state: {
+            ...store.state,
+            revision: store.state.revision + 1,
+            strata: strata.map((s) =>
+              s.id === stratumId
+                ? { ...s, ramps: [...(s.ramps ?? []), ramp].sort((a, b) => a.timeStart - b.timeStart) }
+                : s,
+            ),
+          },
+        };
+      }),
+
+    updateRamp: (stratumId, rampId, patch) =>
+      set((store) => {
+        const strata = strataOf(store.state);
+        const target = strata.find((s) => s.id === stratumId);
+        if (!target || target.locked) return {};
+        return {
+          state: {
+            ...store.state,
+            revision: store.state.revision + 1,
+            strata: strata.map((s) =>
+              s.id !== stratumId
+                ? s
+                : {
+                    ...s,
+                    ramps: (s.ramps ?? [])
+                      .map((r) => (r.id === rampId ? normalizeRamp({ ...r, ...patch, id: r.id }) : r))
+                      .sort((a, b) => a.timeStart - b.timeStart),
+                  },
+            ),
+          },
+        };
+      }),
+
+    removeRamp: (stratumId, rampId) =>
+      set((store) => {
+        const strata = strataOf(store.state);
+        const target = strata.find((s) => s.id === stratumId);
+        if (!target || target.locked) return {};
+        return {
+          state: {
+            ...store.state,
+            revision: store.state.revision + 1,
+            strata: strata.map((s) =>
+              s.id === stratumId ? { ...s, ramps: (s.ramps ?? []).filter((r) => r.id !== rampId) } : s,
+            ),
+          },
+        };
+      }),
+
+    /** 把对象挂到某个时间层（`stratumId` 传空 = 退回不分层，走导演时间）。 */
+    setObjectStratum: (objectId, stratumId) =>
+      set((store) => {
+        const target = store.state.objects.find((o) => o.id === objectId);
+        if (!target) return {};
+        if (target.locked) return {};
+        const next = stratumId && findStratum(store.state, stratumId) ? stratumId : undefined;
+        if ((target.stratumId ?? undefined) === next) return {};
+        return {
+          state: {
+            ...store.state,
+            revision: store.state.revision + 1,
+            objects: store.state.objects.map((o) => (o.id === objectId ? { ...o, stratumId: next } : o)),
+          },
+        };
+      }),
+
+    /**
+     * 装一套子弹时间（B 方案的一键预设）。走 `engine/bulletTime.planBulletTime` 拿 diff，
+     * 这里只负责写入 + 让 duration 撑到够用。
+     *
+     * `duration` 必须一起顶上去：慢层上的段在导演时间上被拉长很多倍（0.05x 下一段层内
+     * 0.4s 占 8s），若沿用作者当初设的 duration，播放/导出会把子弹截在半路。
+     */
+    installBulletTime: (presetId, at) =>
+      set((store) => {
+        const preset = findBulletTimePreset(presetId) ?? DEFAULT_BULLET_PRESET;
+        const plan = planBulletTime(store.state, preset, at);
+        const strata = strataOf(store.state);
+        const nextStrata = plan.added
+          ? [...strata, plan.stratum]
+          : strata.map((s) => (s.id === plan.stratum.id ? plan.stratum : s));
+        const nextState: DirectorState = {
+          ...store.state,
+          revision: store.state.revision + 1,
+          strata: nextStrata,
+        };
+        const need = contentEndTime(nextState);
+        return {
+          state: { ...nextState, duration: Math.max(nextState.duration, need) },
+          bulletTimeSpan: plan.span,
+        };
+      }),
+
     reorderObject: (dragId, targetId) =>
       set((store) => {
         const objects = [...store.state.objects];
@@ -1332,6 +1575,21 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
         color: animal ? animal.color : preset.color,
         ...(animal ? { species: animal.species } : {}),
       };
+      // 抛射物（子弹）**默认挂进子弹时间层**：放下即处于慢动作，导演不必先建层再改归属。
+      // 场景还没有子弹层时顺手建一条标准预设层（幂等 —— 已有则不重复建）。
+      let strata = state.strata;
+      let stratumId: string | undefined;
+      if (category === "projectile") {
+        const existing = findStratum(state, BULLET_STRATUM_ID);
+        if (existing) {
+          stratumId = existing.id;
+        } else {
+          const preset0 = DEFAULT_BULLET_PRESET;
+          strata = [...strataOf(state), buildBulletTimeStratum(preset0, preset0.inRamp.duration)];
+          stratumId = BULLET_STRATUM_ID;
+        }
+        asset.stratumId = stratumId;
+      }
       // 落位：定层高 → 按该层高分离（顺序见 engine/place 的 placeObject）。
       // 新建资产直接落在落点处最高的可站立面上（terrain 模式）；set 叠起来，
       // agent 站上去 —— 落点语义一致。拖放携带了射线拾取的高度时以它为准。
@@ -1345,7 +1603,12 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
         ...(placed.baseY !== undefined ? { baseY: placed.baseY } : {}),
       };
       set({
-        state: { ...state, revision: state.revision + 1, objects: [...state.objects, next] },
+        state: {
+          ...state,
+          revision: state.revision + 1,
+          objects: [...state.objects, next],
+          ...(strata ? { strata } : {}),
+        },
         selectedKind: "object",
         selectedId: id,
         selectedItem: null,
@@ -1358,16 +1621,30 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
      * 只给「组」设定一条路线——锚点（members[0]）承载它，其余队员由求解器按
      * formation 实时跟随（匀速保持编队、变速/变线弹簧回弹）。
      */
-    addGroupAt: (category, count, formation, at, species) => {      const store = get();
+    addGroupAt: (category, count, formation, at, species) => {
+      const store = get();
       const { state } = store;
       const preset = ASSET_PRESETS[category];
       if (!preset) return;
-      // 动物团队：用物种定义覆盖默认体块 / 颜色（缺省物种走注册表默认）。
+      // 动物团队：用物种定义覆盖默认体块 / 颜色（缺省物种走注册表默认).
       const animal = category === "animal" ? ANIMAL_MODELS[species ?? DEFAULT_ANIMAL_SPECIES] : undefined;
       const total = Math.max(1, Math.min(24, Math.round(count) || 1));
       const spacing = 1.3;
       const baseX = at ? Math.round(at.x * 10) / 10 : 0;
       const baseZ = at ? Math.round(at.z * 10) / 10 : 0;
+
+      // 抛射物成组（散弹 / 弹幕）同样默认挂进子弹时间层：放下即慢动作。
+      let strata = state.strata;
+      let bulletLayer: string | undefined;
+      if (category === "projectile") {
+        const existing = findStratum(state, BULLET_STRATUM_ID);
+        if (existing) bulletLayer = existing.id;
+        else {
+          const bp = DEFAULT_BULLET_PRESET;
+          strata = [...strataOf(state), buildBulletTimeStratum(bp, bp.inRamp.duration)];
+          bulletLayer = BULLET_STRATUM_ID;
+        }
+      }
 
       const created: DirectorObject[] = [];
       const members: string[] = [];
@@ -1399,6 +1676,7 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
           footprint: animal ? { ...animal.footprint } : { ...preset.footprint },
           color: animal ? animal.color : preset.color,
           ...(animal ? { species: animal.species } : {}),
+          ...(bulletLayer ? { stratumId: bulletLayer } : {}),
         };
         staged = { ...staged, objects: [...staged.objects, member] };
         const placed = placeObject(staged, id, spawnX, spawnZ, undefined, at?.terrain);
@@ -1431,9 +1709,10 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
           revision: state.revision + 1,
           objects: [...state.objects, ...created],
           groups: [...(state.groups ?? []), group],
+          ...(strata ? { strata } : {}),
         },
         selectedKind: "object",
-        // 选中锚点：之后画路径 / 加 MOVE 都是给整队设定那唯一一条路线。
+        // 选中锚点：之后画路径 / 加 MOVE 都是给整队设定那唯一一条路线.
         selectedId: members[0],
         selectedItem: null,
         selectedPoint: null,
@@ -1929,14 +2208,24 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
       saveManifest(store.manifest);
     },
 
-    addScene: () => {
+    setShotOrder: (ids) => set(({ state }) => ({
+      state: { ...state, shotOrder: ids, revision: state.revision + 1 },
+    })),
+    setBuildingOpen: (building, open) => set(({ state }) => ({
+      state: { ...state, revision: state.revision + 1, objects: state.objects.map(o => {
+        const part = o.streetPart;
+        return part?.building === building && (part.kind === "front" || part.kind === "roof")
+          ? { ...o, hidden: open } : o;
+      }) },
+    })),
+    addScene: (initial, name) => {
       const store = get();
       const id = genSceneId();
-      const blank = createBlankState();
+      const blank = initial ?? createBlankState();
       saveSceneState(id, blank);
       const manifest: StageManifest = {
         ...store.manifest,
-        order: [...store.manifest.order, { id, name: `场景 ${store.manifest.order.length + 1}` }],
+        order: [...store.manifest.order, { id, name: name || `场景 ${store.manifest.order.length + 1}` }],
         activeSceneId: id,
       };
       saveManifest(manifest);
@@ -1951,7 +2240,7 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
         selectedPoint: null,
         radialTarget: null,
         viewMode: "director",
-        activeCameraId: null,
+        activeCameraId: blank.cameras[0]?.id ?? null,
       });
     },
 
@@ -2520,7 +2809,11 @@ export const useDirectorStore = create<DirectorStore>((setParam, get) => {
       // 会在时间轴上塞满节点 —— 段块**左右两端的拖拽把手被这些节点盖住**（就是"拉不动时长"），
       // 节点多了画布也卡。这里用与画布手绘**同一个抽稀器与容差**（`simplifyPath` 保首尾，
       // 所以起终点、接近段端点都不会丢），视觉与走位不变（最坏在弯道内侧偏 0.35m）。
-      get().setSegmentPoints(segment.id, simplifyPath(result.plan.points, HAND_DRAW_EPSILON));
+      // **接上一段的终点**：两条楼梯在平台上各走各的（到达点 ≠ 下一条的坡脚），不接就会
+      // 在段与段之间瞬移 —— 时间轴的「＋」答应过"接在上一段终点"，这里补齐位置那一半。
+      const prevLeg = moves[moves.indexOf(segment) - 1] ?? null;
+      const connected = connectToPreviousEnd(state, prevLeg, result.plan.points);
+      get().setSegmentPoints(segment.id, simplifyPath(connected, HAND_DRAW_EPSILON));
       set({
         walkPick: null,
         pickHint: null,

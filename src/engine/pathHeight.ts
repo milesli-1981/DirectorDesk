@@ -6,6 +6,7 @@ import { curveVal, normalizeEase } from "./ease";
 import { worldModeOf } from "./worldMode";
 import { samplePath, segmentRoutePoints } from "./path";
 import { objectPosition, routeObstaclesFor } from "./solver";
+import { objectLocalTime } from "./timeMap";
 
 /**
  * 「这个对象此刻该被画在多高」的**唯一权威**。
@@ -114,19 +115,36 @@ export function pathHeightAt(
 ): number {
   if (object.role === "set") return objectBottom(object);
 
-  const seg = activeSegmentAt(state, object.id, time);
+  // **先把导演时间换算成层内时间**再查段。
+  //
+  // 段的 `timeStart/timeEnd` 住在各自的**层内时间轴**上（见 `engine/timeMap`）：一颗 0.05x
+  // 层的子弹，段窗口是层内 `[0, 0.4]`，而它在导演时间上要飞 4.2s。若直接拿导演时间
+  // 去 `activeSegmentAt`，导演 2.6s 时会**找不到段**（2.6 ∉ [0, 0.4]）→ 回落到贴地，
+  // 表现为「子弹齐胸飞来，却一路贴着地皮走」（实测过）。
+  //
+  // 换算放在这里而不是各调用方，因为本函数**所有**调用方（`bodyHeightAt` / `stanceOf`
+  // 的 walkY / `cameraSolver` / `pick`）传进来的都是导演时间；`solver.ts` 不走这里，
+  // 所以不存在"转两次"的风险。
+  const t = objectLocalTime(state, object, time);
+
+  const seg = activeSegmentAt(state, object.id, t);
   if (seg && arcActive(state, seg)) {
-    const u = segmentProgressAt(seg, time);
+    const u = segmentProgressAt(seg, t);
     const y0 = groundAtStart(state, object, seg);
     const y1 = groundAtEnd(state, object, seg);
     if (!arcIsFlat(seg.arc!, y0, y1)) {
       return arcAtU(seg.arc!, u, y0, y1);
     }
   }
+  // 恒定离地高度（`MoveSegment.cruiseY`）：子弹 / 悬浮物的平飞弹道。
+  // 必须排在弧线之后、贴地之前 —— 弧线是作者显式的"起伏"，优先级高于恒定高度。
+  if (seg && typeof seg.cruiseY === "number" && Number.isFinite(seg.cruiseY)) {
+    return seg.cruiseY;
+  }
 
   // 老路径：瞬时垂直对齐（无弧线 / planar / 弧线为空）—— 但**台阶的落差要做 y 低通**，
   // 否则目标每上一级台阶身体会瞬跳一级（0.3m），跟镜也一起弹。
-  return steppedGroundAt(state, object, x, z, time);
+  return steppedGroundAt(state, object, x, z, t);
 }
 
 /**

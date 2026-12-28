@@ -14,7 +14,15 @@ export type AssetCategory =
   | "nature"
   | "prop"
   /** 台阶 / 平台 / 墙：可站立的静态构筑物。h ≤ maxStep 时人会自动迈上去。 */
-  | "structure";
+  | "structure"
+  /**
+   * 抛射物（子弹 / 飞刀 / 火星）。**唯一默认不属于任何时间层的类别** ——
+   * 「子弹时间」这个名字本身就是在说它，所以 `addAsset("projectile")` 会自动
+   * 把它挂进 slow 层（见 `engine/bulletTime.ts: ensureProjectileStratum`）。
+   *
+   * 渲染上不是方块：见 `WorldView` 的 ProjectileRig（弹体 + 沿速度反向的曳光尾迹）。
+   */
+  | "projectile";
 
 /** 动物物种：决定使用哪个 GLB 模型。来源见 `engine/animalModels.ts`。 */
 export type AnimalSpecies =
@@ -189,8 +197,18 @@ export interface Locomotion {
   foot: { w: number; d: number };
 }
 
+export interface ModelPart {
+  shape: "box" | "sphere" | "cylinder" | "cone" | "torus";
+  size: Vec3;
+  at: Vec3;
+  rotate: Vec3;
+  color: string;
+}
+
 export interface DirectorObject {
   id: string;
+  model?: { parts: ModelPart[]; original: Footprint; zone: string };
+  streetPart?: { building: string; kind: "wall" | "front" | "roof" | "room" | "furniture" | "rubble"; seed: number };
   /**
    * 显示名（可在 item list 双击修改）。为空时回退显示 id。
    * id 始终是场景内的稳定标识（被 segment / constraint / camera target 引用），
@@ -255,6 +273,17 @@ export interface DirectorObject {
   hidden?: boolean;
   /** human 类资产的静态姿势基线（本地欧拉角）；缺省 = 标准站姿。 */
   pose?: Pose;
+  /**
+   * 所属时间层 id（`DirectorState.strata`）。缺省 = 不分层，走导演时间（1x）。
+   *
+   * **时间语义（关键）**：属于层的对象，它的 MOVE Segment 的 `timeStart/timeEnd`
+   * 读作**层内时间**；求解时先把导演时间 `t` 映射成层内时间 `g(t)`（见 `engine/timeMap.ts`）
+   * 再查段。所以 0.3x 的层上一段 `[0, 1.5]` 在导演时间上会走 5 秒。
+   *
+   * 约束 / 动作片段 / 相机**不分层** —— 它们的时间窗始终是导演时间。
+   * 电影里摄影机也是「现实侧」：子弹时间中相机照样实时推进。
+   */
+  stratumId?: string;
 }
 
 /** 资产显示名：优先用用户改过的 name，未命名则回退 id（id 始终是稳定标识）。 */
@@ -328,6 +357,24 @@ export interface MoveSegment {
    * 与 Shift 覆盖同理：这是**作者显式意图**，不是世界模式的替代品。
    */
   arcAlways?: boolean;
+  /**
+   * 整段**恒定离地高度**（米，世界的 y）。给子弹、悬浮物、飞行器用。
+   *
+   * ## 为什么需要它（而不是靠 `baseY`）
+   *
+   * 演员的渲染高度走 `bodyHeightAt` → `pathHeightAt` → `steppedGroundAt`，也就是
+   * **贴着它脚下那张站立面**。`DirectorObject.baseY` 只在「没有段」时才是摆放层高；
+   * 一旦对象有了段，高度就完全由路径 / 弧线决定，`baseY` 被忽略。
+   *
+   * 于是平弹道子弹（不抛物线、不跳跃）会一路贴着地皮走 —— 电影里子弹是齐胸飞行的，
+   * 贴地既不对、也读不出「从人面前横穿」的观感。
+   *
+   * 弧线也解决不了：`arc` 的两端取段首/段尾的地面高（0），`apex` 决定顶点，
+   * 于是弹道变成「贴地 → 升到 apex → 落回贴地」的两段抛物线（实测曳光在画面底部）。
+   *
+   * 缺省 = 不生效，沿用「贴地」这一既有行为，老场景逐值不变。
+   */
+  cruiseY?: number;
 }
 
 /** 相邻两条 leg 的交接点模式。 */
@@ -461,6 +508,7 @@ export interface ActionClip {
   pose?: Pose;
 }
 
+
 /** Camera 是真正的独立 3D Object：FRAMING / VIEW / LENS / MOTION / TARGET。 */
 export interface CameraObject {
   id: string;
@@ -491,10 +539,10 @@ export interface CameraObject {
    */
   otsOffset?: number;
   /** 荷兰角：画面滚转角度（度），正值顺时针倾斜。 */
-  roll?: number;
-  /** 相机平台：ground = 地面机（默认）；drone = 无人机，自带基础飞行高度、不受地面约束。 */
-  kind?: "ground" | "drone";
-  /**
+    roll?: number;
+    /** 相机平台：ground = 地面机（默认）；drone = 无人机，自带基础飞行高度、不受地面约束。 */
+    kind?: "ground" | "drone";
+    /**
    * 是否显示这个相机的名字标签（**个体级覆盖**，与 `DirectorObject.showName` 同语义）。
    * 缺省 = 跟随场景名字开关 `DirectorState.showNames`（"开"全显示 / "关"全隐藏 / "默认"跟随个体）。
    * 场景级下拉框在画布工具条，个体级眼睛图标在选中本相机或资产时点亮。
@@ -533,6 +581,8 @@ export interface CameraObject {
   followJumpHeight?: boolean;
   /** 自动对焦（默认 true）：无意图主体（自由 PATH 等）时，对焦到画面内最靠近构图中心的演员。 */
   autoFocus?: boolean;
+  /** 没有跟踪主体的布景镜头可指定世界空间对焦点。 */
+  focusMark?: Vec3;
 }
 
 /**
@@ -574,6 +624,10 @@ export interface CameraKey {
  */
 export interface CameraMove {
   id: string;
+  /** 交付给生成或剪辑环节的逐镜描述。 */
+  note?: string;
+  /** 本机 ComfyUI 队列中的样片任务，可在重新打开场景后查询。 */
+  sampleJob?: string;
   camera: string;
   type: CameraMotionType;
   timeStart: number;
@@ -677,11 +731,88 @@ export interface DirectorGroup {
   locked?: boolean;
 }
 
+/* --------------------------------------------------------- 时间层（Time Stratum） */
+
+/**
+ * 时间倍率斜坡：在导演时间 `[timeStart, timeEnd]` 上，把该层的流速从 `fromScale`
+ * 平滑过渡到 `toScale`，过渡形状由 `ease` 决定。
+ *
+ * ## 为什么两端都要显式给，而不是"过渡到层基准"
+ *
+ * 子弹时间不是"把整层调慢"，而是**一个临时的慢动作窗口**：
+ *
+ * ```text
+ * 1x ──缓入──▶ 0.05x ──保持──▶ 0.05x ──缓出──▶ 1x ──▶ 1x（之后都是 1x）
+ * ```
+ *
+ * 若把"层基准"当作斜坡的目标，层基准就得是 0.05x，于是**恢复期无处安放** ——
+ * 时间一旦慢下来就再也回不去了（实测 t=12s 时仍是 0.05x）。
+ * 所以 `toScale` 必须独立于 `scale`：前者是这一段的终点，后者是"没有斜坡时的常态"。
+ *
+ * `toScale` 缺省 = 层基准（等价于"过渡到常态"，也是旧场景 JSON 的解释方式）。
+ *
+ * 时刻是**导演时间**（时间轴上看得见的那条），不是层内时间。
+ */
+export interface TimeRamp {
+  id: string;
+  timeStart: number;
+  timeEnd: number;
+  /** 斜坡起点流速。缺省 = 层基准。 */
+  fromScale?: number;
+  /** 斜坡终点流速。缺省 = 层基准。 */
+  toScale?: number;
+  ease?: EaseCurve;
+}
+
+/**
+ * 时间层 = 一组共享独立时钟的对象。
+ *
+ * 求解侧只有一条规则：**`timeStart/timeEnd` 属于层内时间轴**。
+ * 导演时间 `t` 先经 `g(t) = ∫₀ᵗ scale(u) du` 映射为层内时间再查段
+ * （实现见 `engine/timeMap.ts`，缓动曲线有闭式积分，所以是 O(1) 且可任意拖拽复算）。
+ *
+ * 什么时候需要它：
+ * - **子弹时间**：子弹挂 slow 层（0.05–0.3x），人和相机留在 1x 导演时间上；
+ * - 任何「一部分东西慢、另一部分照常」的表达。
+ *
+ * 不需要它的情况：只想整体放慢 —— 用 `DirectorState.timeScale`，别新建层。
+ */
+export interface TimeStratum {
+  id: string;
+  name?: string;
+  /** 层基准流速。缺省 1。 */
+  scale?: number;
+  /** 斜坡表（可多个 / 可为空 = 恒定流速）。求值时按 `timeStart` 排序。 */
+  ramps?: TimeRamp[];
+  /** 时间轴 / 3D 里标识这条层的颜色。 */
+  color?: string;
+  /** 锁定后不可删除或改流速（防误触）。 */
+  locked?: boolean;
+}
+
 export interface DirectorState {
   revision: number;
+  layout?: { source?: string; description: string; zones: string[]; sky: string };
+  street?: { width: number; length: number; ruined: boolean; seed: number; description: string };
+  /** 成片播放顺序。未收录的新片段按时间追加。 */
+  shotOrder?: string[];
   duration: number;
   /** 项目级 Master Ratio，Shot 可覆盖。 */
   aspectRatio: AspectRatio;
+  /**
+   * 全局时间倍率（1 = 实时）。**不分层**，作用于所有对象与相机 ——
+   * 就是导演自己想要的「整体慢动作」。
+   *
+   * 与 `strata` 的区别：这里是导演的一把总闸（相对时间轴长度不变，只放慢播放）；
+   * `strata` 是世界内部的分层时钟（段窗口属于层内时间轴，会被拉长）。
+   * 两者相乘，见 `engine/timeMap.ts: directorRate`。
+   */
+  timeScale?: number;
+  /**
+   * 时间层。旧场景 JSON 无此字段时默认 `[]` —— 等价于「所有对象都在 1x 的导演时间上」，
+   * 逐值与扩展前一致。
+   */
+  strata?: TimeStratum[];
   objects: DirectorObject[];
   segments: MoveSegment[];
   handoffs: Handoff[];

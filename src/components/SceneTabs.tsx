@@ -88,7 +88,7 @@ export function SceneTabs() {
             </button>
           </div>
         ))}
-        <button type="button" className="tab-add" title="新建场景页" onClick={addScene}>
+        <button type="button" className="tab-add" title="新建场景页" onClick={() => addScene()}>
           ＋
         </button>
         <button

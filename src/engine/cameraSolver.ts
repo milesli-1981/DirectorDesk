@@ -437,9 +437,11 @@ export function activeCameraMove(
   time: number,
 ): CameraMove | undefined {
   // 各相机运镜段相互独立、互不重叠，因此覆盖当前时间的那一条即生效。
-  return state.cameraMoves.find(
-    (move) => move.camera === cameraId && time >= move.timeStart && time <= move.timeEnd,
+  const covering = state.cameraMoves.find(
+    move => move.camera === cameraId && time >= move.timeStart && time < move.timeEnd,
   );
+  // 相邻片段共用切点时，首帧取新片段。独立片段的最后一帧仍保留末姿。
+  return covering ?? state.cameraMoves.find(move => move.camera === cameraId && time === move.timeEnd);
 }
 
 /** 解析当前生效的稳定方式（风格轴）：段级覆盖 > 相机默认 > 旧场景 motion:"HANDHELD" 兼容 > 默认锁定。 */

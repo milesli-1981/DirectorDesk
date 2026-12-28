@@ -1,0 +1,216 @@
+{
+  "manifest": {
+    "name": "走廊错身",
+    "order": [
+      {
+        "id": "SCN_HALLWAY_PASS",
+        "name": "走廊错身"
+      }
+    ],
+    "activeSceneId": "SCN_HALLWAY_PASS"
+  },
+  "scenes": {
+    "SCN_HALLWAY_PASS": {
+      "revision": 1,
+      "duration": 6,
+      "aspectRatio": "16:9",
+      "objects": [
+        {
+          "id": "阿宁",
+          "type": "actor",
+          "category": "human",
+          "role": "agent",
+          "x": -0.55,
+          "z": 2.4,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.6,
+            "d": 0.6,
+            "h": 1.8
+          },
+          "color": "#46a6ed",
+          "locked": false
+        },
+        {
+          "id": "小周",
+          "type": "actor",
+          "category": "human",
+          "role": "agent",
+          "x": 0.55,
+          "z": -2.4,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.6,
+            "d": 0.6,
+            "h": 1.8
+          },
+          "color": "#ef9d50",
+          "locked": false
+        },
+        {
+          "id": "左墙",
+          "type": "prop",
+          "category": "building",
+          "role": "set",
+          "x": -2.5,
+          "z": 0,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.2,
+            "d": 10,
+            "h": 2.6
+          },
+          "color": "#758397",
+          "locked": true
+        },
+        {
+          "id": "右墙",
+          "type": "prop",
+          "category": "building",
+          "role": "set",
+          "x": 2.5,
+          "z": 0,
+          "rotation": 0,
+          "footprint": {
+            "w": 0.2,
+            "d": 10,
+            "h": 2.6
+          },
+          "color": "#758397",
+          "locked": true
+        }
+      ],
+      "segments": [
+        {
+          "id": "SEG_0",
+          "type": "MOVE",
+          "object": "阿宁",
+          "timeStart": 0,
+          "timeEnd": 2.8,
+          "ease": [
+            0.42,
+            0,
+            0.58,
+            1
+          ],
+          "startX": -0.55,
+          "startZ": 2.4,
+          "endX": -0.55,
+          "endZ": -0.9,
+          "points": []
+        },
+        {
+          "id": "SEG_1",
+          "type": "MOVE",
+          "object": "小周",
+          "timeStart": 0,
+          "timeEnd": 4.6,
+          "ease": [
+            0.42,
+            0,
+            0.58,
+            1
+          ],
+          "startX": 0.55,
+          "startZ": -2.4,
+          "endX": 0.55,
+          "endZ": 2.4,
+          "points": []
+        }
+      ],
+      "handoffs": [],
+      "constraints": [
+        {
+          "id": "TURN_BACK",
+          "type": "LOOK_AT",
+          "subject": "阿宁",
+          "target": "小周",
+          "timeStart": 3.2,
+          "timeEnd": 6
+        }
+      ],
+      "cameras": [
+        {
+          "id": "CAM_FOLLOW",
+          "name": "跟拍",
+          "color": "#c792ea",
+          "targetId": "阿宁",
+          "framing": "medium",
+          "view": "eye_level",
+          "side": "back_3_4",
+          "lensMm": 35,
+          "motion": "FOLLOW",
+          "kind": "ground"
+        },
+        {
+          "id": "CAM_REVERSE",
+          "name": "过肩反打",
+          "color": "#c792ea",
+          "targetId": "阿宁",
+          "framing": "medium",
+          "view": "eye_level",
+          "side": "back_3_4",
+          "lensMm": 50,
+          "motion": "STATIC",
+          "targetType": "OTS",
+          "kind": "ground",
+          "shoulderId": "小周",
+          "otsSide": "R"
+        }
+      ],
+      "cameraMoves": [
+        {
+          "id": "MV_0",
+          "camera": "CAM_FOLLOW",
+          "type": "FOLLOW",
+          "timeStart": 0,
+          "timeEnd": 3.2,
+          "targetId": "阿宁",
+          "orbitDeg": 0,
+          "dollyScale": 1,
+          "craneHeight": 0,
+          "ease": [
+            0.42,
+            0,
+            0.58,
+            1
+          ]
+        },
+        {
+          "id": "MV_1",
+          "camera": "CAM_REVERSE",
+          "type": "STATIC",
+          "timeStart": 3.2,
+          "timeEnd": 6,
+          "targetId": "阿宁",
+          "orbitDeg": 0,
+          "dollyScale": 1,
+          "craneHeight": 0,
+          "ease": [
+            0.42,
+            0,
+            0.58,
+            1
+          ]
+        }
+      ],
+      "cameraJunctions": [],
+      "actions": [
+        {
+          "id": "ACT_1",
+          "object": "阿宁",
+          "kind": "walk",
+          "timeStart": 0,
+          "timeEnd": 2.8
+        },
+        {
+          "id": "ACT_2",
+          "object": "小周",
+          "kind": "walk",
+          "timeStart": 0,
+          "timeEnd": 4.6
+        }
+      ]
+    }
+  }
+}

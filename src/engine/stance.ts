@@ -1,5 +1,5 @@
 import { DirectorObject, DirectorState, Vec3 } from "../domain/schema";
-import { standingHeightFor, supportUnder } from "./ground";
+import { objectBottom, standingHeightFor, supportUnder } from "./ground";
 import { locomotionOf } from "./locomotion";
 import { topPlaneOf } from "./raycast";
 import { airborneLiftAt, pathHeightAt, arcActive, activeSegmentAt, arcEndHeights } from "./pathHeight";
@@ -308,6 +308,50 @@ export function stanceOf(
     : pelvisLiftOf(state, object, x, z, yaw, pitch, walkY);
   const { airborne, lift } = airborneOf(state, object, x, z, time);
   return { surface, pitch, roll, pelvisLift, airborne, lift };
+}
+
+/**
+ * 团队队员该用**谁**去问高度：他不是队首、且自己没有 MOVE 段时，用队首。
+ *
+ * 队员走的是队首那条路线，但 `pathHeightAt` 是按"它自己有没有段 / 段上的缓动进度"算的 ——
+ * 队员没有段 ⇒ 走退化的地面判定，只能从地面抬一个 `maxStep` ⇒ **上不了楼梯面**。
+ *
+ * （原先长在 `components/WorldView` 里，只有渲染在用；拾取盒也要用它 ⇒ 挪进 engine，
+ * 避免"渲染一个出处、拾取另一个出处"。）
+ */
+export function heightOwnerOf(state: DirectorState, object: DirectorObject): DirectorObject {
+  const hasOwn = state.segments.some((s) => s.object === object.id);
+  if (hasOwn) return object;
+  const g = (state.groups ?? []).find(
+    (x) => x.dynamics && x.members.includes(object.id) && x.members[0] !== object.id,
+  );
+  if (!g) return object;
+  return state.objects.find((o) => o.id === g.members[0]) ?? object;
+}
+
+/**
+ * **画布上这个对象被画在多高** —— 渲染 / 拾取盒 / 读数三处**唯一**的出处。
+ *
+ * `= pathHeightAt`（走动高度，含累进剖面 / 弧线）+ 骨盆抬升 + `pose.rootY`。
+ *
+ * ## 为什么拾取盒必须用这个、不能用 `standingHeightFor`
+ *
+ * 拾取盒原先取"以 `baseY + maxStep` 封顶的最高面"，而渲染取累进剖面。人一上楼梯这两者
+ * 就分家（楼梯面高出 `baseY + maxStep` 时，剖面在升、封顶查询停住）—— 于是**看得见的人**
+ * 与**射线能打中的盒子**差好几米：作者点的是画面上那个人，射线打的却是底下那个盒子，
+ * 表现就是**选不中、弹不出环形菜单、后续操作全部断掉**。同一件事只能有一个出处。
+ */
+export function bodyHeightAt(
+  state: DirectorState,
+  object: DirectorObject,
+  x: number,
+  z: number,
+  time: number,
+): number {
+  if (object.role === "set") return objectBottom(object);
+  const y = pathHeightAt(state, heightOwnerOf(state, object), x, z, time);
+  const st = stanceOf(state, object.id, time, x, z);
+  return y + st.pelvisLift + (object.pose?.rootY ?? 0);
 }
 
 /**

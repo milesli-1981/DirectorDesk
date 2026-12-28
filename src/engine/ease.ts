@@ -38,10 +38,10 @@ export function isSameEase(a: EaseCurve, b: EaseCurve): boolean {
  * 求 cubic-bezier 在时间进度 u 上的值。
  * 先牛顿迭代，失败后退化为二分，保证 [0,1] 上单调可解。
  */
-export function easeVal(a: EaseCurve, u: number): number {
+export function easeVal(a: EaseCurve | undefined, u: number): number {
   if (u <= 0) return 0;
   if (u >= 1) return 1;
-  const [x1, y1, x2, y2] = a;
+  const [x1, y1, x2, y2] = normalizeEase(a);
   if (x1 === 0 && y1 === 0 && x2 === 1 && y2 === 1) return u;
 
   const cx = 3 * x1;
